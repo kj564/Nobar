@@ -1,0 +1,693 @@
+     1→import { NextResponse } from "next/server";
+     2→import { fetchMovieDetailEnglish, fetchTVDetailEnglish } from "@/lib/tmdb";
+     3→
+     4→// GET /api/stream/[id]?kind=movie|tv&season=1&episode=1
+     5→// mzfi.me direct MP4 — NO ADS, NO IFRAME, direct stream.
+     6→// Fallback: videm.xyz / vidlink.pro embed URL (has ads).
+     7→//
+     8→// mzfi.me = moviebox.ph = movieboxhd.net — same aoneroom BFF backend.
+     9→// Catalog is HUGE (thousands of titles, verified via /subject/search).
+    10→// Previously limited to ~50-100 because we scanned /home?page=1..5 —
+    11→// now we use /subject/search POST which returns the full catalog.
+    12→//
+    13→// Vercel: set maxDuration to 60s (Pro plan) so the mzfi chain
+    14→// (token + search + play + retry + caption) doesn't time out.
+    15→// On Hobby plan (10s), cold-start + 6 fetch calls + retry could exceed.
+    16→
+    17→export const dynamic = "force-dynamic";
+    18→export const maxDuration = 60; // seconds — Vercel function timeout
+    19→
+    20→// ─── In-memory cache for search results ────────────────────────────
+    21→// Prevents rate-limiting from mzfi (429s) on repeated lookups.
+    22→// - Positive cache: 5min TTL (subjectId match found)
+    23→// - Negative cache: 1min TTL (no match — retry sooner in case mzfi
+    24→//   catalog was updated or previous search hit a transient 429)
+    25→//
+    26→// ─── Request deduplication ──────────────────────────────────────────
+    27→// When multiple concurrent requests arrive for the same title+year
+    28→// (e.g. 5 users open the same movie simultaneously), only ONE search
+    29→// call is fired to mzfi — the others await the in-flight promise.
+    30→// This prevents token-mint storms and 429 rate-limiting.
+    31→
+    32→type SubjectMatch = { subjectId: string; detailPath: string };
+    33→type CacheEntry = { data: SubjectMatch | null; ts: number; isNegative: boolean };
+    34→const searchCache = new Map<string, CacheEntry>();
+    35→const POSITIVE_TTL = 30 * 60 * 1000; // 30 minutes (catalog rarely changes)
+    36→const NEGATIVE_TTL = 2 * 60 * 1000;  // 2 minutes (retry sooner)
+    37→
+    38→// ─── Guest token cache ──────────────────────────────────────────────
+    39→// mzfi guest tokens are HS256 JWTs with TTL=90 DAYS (Max-Age=7776000).
+    40→// Re-minting on every request wastes 200-500ms per call. Cache the token
+    41→// in-memory for 1 hour — well within its 90-day validity. If mzfi 401s
+    42→// us (token revoked/expired), we re-mint on demand.
+    43→type TokenEntry = { token: string; ts: number };
+    44→let cachedToken: TokenEntry | null = null;
+    45→let inflightTokenRequest: Promise<string | null> | null = null;
+    46→const TOKEN_TTL = 60 * 60 * 1000; // 1 hour (token itself lasts 90 days)
+    47→
+    48→/**
+    49→ * Mint (or return cached) mzfi guest token.
+    50→ * Deduplicates concurrent requests — only one mint call fires at a time.
+    51→ * Exported for reuse by /api/stream/[id]/subtitles (avoids re-minting).
+    52→ */
+    53→export async function getMzfiToken(): Promise<string | null> {
+    54→  // Fast path: cached + fresh
+    55→  if (cachedToken && Date.now() - cachedToken.ts < TOKEN_TTL) {
+    56→    return cachedToken.token;
+    57→  }
+    58→  // Deduplicate: if a mint is already in-flight, await it
+    59→  if (inflightTokenRequest) {
+    60→    return inflightTokenRequest;
+    61→  }
+    62→  inflightTokenRequest = (async () => {
+    63→    try {
+    64→      const tokenRes = await fetch("https://mzfi.me/wefeed-h5api-bff/home?page=1", {
+    65→        headers: { ...COMMON_HEADERS, Referer: "https://mzfi.me/" },
+    66→      });
+    67→      const setCookie = tokenRes.headers.get("set-cookie") || "";
+    68→      const xUser = tokenRes.headers.get("x-user") || "";
+    69→      let token: string | null = null;
+    70→      const tokenMatch = setCookie.match(/(?:mb_guest_token|token)=([^;]+)/);
+    71→      if (tokenMatch) {
+    72→        token = tokenMatch[1].replace(/%22/g, "").replace(/^"|"$/g, "");
+    73→      } else if (xUser) {
+    74→        const m = xUser.match(/"token"\s*:\s*"([^"]+)"/);
+    75→        if (m) token = m[1];
+    76→      }
+    77→      if (token) {
+    78→        cachedToken = { token, ts: Date.now() };
+    79→      }
+    80→      return token;
+    81→    } catch {
+    82→      return null;
+    83→    } finally {
+    84→      inflightTokenRequest = null;
+    85→    }
+    86→  })();
+    87→  return inflightTokenRequest;
+    88→}
+    89→
+    90→
+    91→// In-flight request deduplication: key → Promise<SubjectMatch|null>
+    92→const inflightSearches = new Map<string, Promise<SubjectMatch & { subjectType: number } | null>>();
+    93→
+    94→const COMMON_HEADERS = {
+    95→  "User-Agent":
+    96→    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+    97→  Accept: "application/json",
+    98→  Origin: "https://mzfi.me",
+    99→  // NOTE: do NOT send x-vip-restrict: 1 — it causes the BFF to return
+   100→  // vipLocked=true + empty stream URLs. Without it, all streams unlock
+   101→  // (including 1080p). Verified live for Frozen (2013), Inside Out 2 (2024).
+   102→  // The mzfi.me web app sends x-vip-restrict but only for display metadata;
+   103→  // the play endpoint should be called WITHOUT it.
+   104→};
+   105→
+   106→export async function GET(
+   107→  request: Request,
+   108→  { params }: { params: Promise<{ id: string }> }
+   109→) {
+   110→  const { id } = await params;
+   111→  const tmdbId = Number(id);
+   112→  if (!Number.isFinite(tmdbId)) {
+   113→    return NextResponse.json({ error: "Invalid ID" }, { status: 400 });
+   114→  }
+   115→
+   116→  const url = new URL(request.url);
+   117→  const kind = (url.searchParams.get("kind") || "movie") as "movie" | "tv";
+   118→  const season = url.searchParams.get("season")
+   119→    ? Number(url.searchParams.get("season"))
+   120→    : 1;
+   121→  const episode = url.searchParams.get("episode")
+   122→    ? Number(url.searchParams.get("episode"))
+   123→    : 1;
+   124→
+   125→  // Get title + year from TMDB (ENGLISH locale — mzfi catalog uses English
+   126→  // titles, e.g. "Thor: Love and Thunder" not the id-ID "Thor: Cinta dan Guntur").
+   127→  let title = "";
+   128→  let year = "";
+   129→  let imdbId: string | null = null;
+   130→  let tmdbStatus = "";
+   131→  let tmdbReleaseDate = "";
+   132→
+   133→  // ─── Parallelize TMDB fetch + mzfi token mint ───
+   134→  // Old code awaited TMDB before mzfi (sequential). But the mzfi token mint
+   135→  // doesn't depend on TMDB — kick it off in parallel. Saves 200-500ms.
+   136→  const tmdbPromise = (async () => {
+   137→    try {
+   138→      const detail =
+   139→        kind === "tv" ? await fetchTVDetailEnglish(tmdbId) : await fetchMovieDetailEnglish(tmdbId);
+   140→      title = detail.title || detail.name || "";
+   141→      imdbId = (detail as any).imdb_id || null;
+   142→      tmdbStatus = (detail as any).status || "";
+   143→      const dateField = kind === "tv" ? "first_air_date" : "release_date";
+   144→      tmdbReleaseDate = (detail as any)[dateField] || "";
+   145→      year = tmdbReleaseDate ? String(tmdbReleaseDate).slice(0, 4) : "";
+   146→    } catch {
+   147→      // TMDB lookup failed — still allow embed fallback below
+   148→    }
+   149→  })();
+   150→
+   151→  // Kick off token mint in parallel — by the time TMDB resolves, token
+   152→  // is already in cache and fetchMzfiStream skips the mint step entirely.
+   153→  const tokenWarmupPromise = getMzfiToken();
+   154→
+   155→  const result: {
+   156→    sources: Array<{
+   157→      quality: string;
+   158→      url: string;
+   159→      provider: string;
+   160→      type: string;
+   161→    }>;
+   162→    subtitles: Array<{ language: string; url: string }>;
+   163→    embedUrl: string | null;
+   164→    dashSource: {
+   165→      url: string;
+   166→      provider: string;
+   167→      maxBitrate: string;
+   168→      codec: string;
+   169→    } | null;
+   170→  } = { sources: [], subtitles: [], embedUrl: null, dashSource: null };
+   171→
+   172→  // Wait for TMDB before mzfi search (need title for search keyword)
+   173→  await tmdbPromise;
+   174→  await tokenWarmupPromise; // almost always already resolved by now
+   175→
+   176→  // ─── mzfi.me direct MP4 (NO ADS) ───
+   177→  // Skip mzfi for unreleased movies — mzfi returns trailers for upcoming films
+   178→  const isUnreleased =
+   179→    kind === "movie" &&
+   180→    (tmdbStatus === "Rumored" ||
+   181→     tmdbStatus === "Planned" ||
+   182→     tmdbStatus === "In Production" ||
+   183→     tmdbStatus === "Post Production");
+   184→
+   185→  // ─── Adaptive (DASH) source ───────────────────────────────────────
+   186→  // HEVC adaptive bitrate (1080/720/480 in one MPD) — buttery smooth
+   187→  // playback: client auto-switches quality based on bandwidth, no
+   188→  // buffering on slow connections, no manual quality picker needed.
+   189→  // Requires X-MB-Token header on every CDN request → proxy injects
+   190→  // it when URL is on sbcdnw.hakunaymatata.com.
+   191→  let dashSource: {
+   192→    url: string;          // proxied MPD URL (/api/proxy?url=...&mbtoken=...)
+   193→    provider: string;
+   194→    maxBitrate: string;    // "1080", "720", etc. for display only
+   195→    codec: string;         // "hevc" / "h264" — for compatibility check
+   196→  } | null = null;
+   197→
+   198→  if (!isUnreleased) {
+   199→  try {
+   200→    const mzfiData = await fetchMzfiStream(title, year, kind, season, episode);
+   201→    if (mzfiData?.hasResource && Array.isArray(mzfiData.streams)) {
+   202→      // Trailer detection: use mzfi 'size' field (bytes) instead of HEAD request
+   203→      // Trailers are < 50MB, full movies are > 100MB
+   204→      // mzfi returns size as number (bytes) — check it directly (no HTTP roundtrip!)
+   205→      const sorted = mzfiData.streams
+   206→        .filter((s: any) => s.url && !s.vipLocked && s.format === "MP4")
+   207→        .filter((s: any) => {
+   208→          const size = Number(s.size) || 0;
+   209→          if (size > 0 && size < 50_000_000) {
+   210→            console.log(`[stream] Skipping trailer: ${s.resolutions}p = ${(size/1e6).toFixed(1)}MB`);
+   211→            return false;
+   212→          }
+   213→          return true;
+   214→        })
+   215→        .sort((a: any, b: any) => Number(a.resolutions) - Number(b.resolutions));
+   216→
+   217→      for (const stream of sorted) {
+   218→        const proxyUrl = `/api/proxy?url=${encodeURIComponent(stream.url)}`;
+   219→        result.sources.push({
+   220→          quality: `${stream.resolutions}p`,
+   221→          url: proxyUrl,
+   222→          provider: "mzfi.me",
+   223→          type: "mp4",
+   224→        });
+   225→      }
+   226→
+   227→      // ─── Extract DASH adaptive source ──────────────────────────
+   228→      // mzfiData.dash[] has multi-bitrate HEVC MPD manifests.
+   229→      // Pick the highest-resolution DASH variant (better ABR range).
+   230→      // The signCookie (X-MB-Token) is required by sbcdnw CDN.
+   231→      const dashArr = (mzfiData as any).dash || [];
+   232→      const playableDash = dashArr.filter(
+   233→        (d: any) => d?.url && d?.signCookie && d?.signHeaderKey === "X-MB-Token"
+   234→      );
+   235→      if (playableDash.length > 0) {
+   236→        // Pick the one with highest resolutions string (e.g. "1080,720,480" > "720,480")
+   237→        const best = playableDash.reduce((a: any, b: any) => {
+   238→          const ar = Number(String(a.resolutions).split(",")[0]) || 0;
+   239→          const br = Number(String(b.resolutions).split(",")[0]) || 0;
+   240→          return ar >= br ? a : b;
+   241→        });
+   242→        const mpdUrl = `/api/proxy?url=${encodeURIComponent(best.url)}&mbtoken=${encodeURIComponent(best.signCookie)}`;
+   243→        const maxRes = String(best.resolutions || "").split(",")[0] || "auto";
+   244→        dashSource = {
+   245→          url: mpdUrl,
+   246→          provider: "mzfi.me (DASH)",
+   247→          maxBitrate: `${maxRes}p`,
+   248→          codec: best.codecName || "hevc",
+   249→        };
+   250→        console.log(`[stream] DASH adaptive: ${best.resolutions} (${best.codecName})`);
+   251→      }
+   252→
+   253→      // Lazy subtitle fetch: return a placeholder URL that the client can
+   254→      // call on-demand (separate /api/stream/[id]/subtitles endpoint).
+   255→      // This saves latency on the main stream response — critical for
+   256→      // Vercel function timeout. Subtitles fetched when user opens the menu.
+   257→      // ALWAYS include placeholder (subtitles route tries mzfi → subtitlecat fallback).
+   258→      result.subtitles = [
+   259→        {
+   260→          language: "Available",
+   261→          url: `/api/stream/${tmdbId}/subtitles?kind=${kind}&season=${season}&episode=${episode}&_=${Date.now()}`,
+   262→        },
+   263→      ];
+   264→    }
+   265→    } catch (err) {
+   266→    console.error("[stream] mzfi fetch failed:", err);
+   267→  }
+   268→  } // end if (!isUnreleased)
+   269→
+   270→  // ─── vidlink.pro fallback (direct MP4 via WASM token) ───
+   271→  // Only try vidlink.pro if mzfi returned no sources.
+   272→  // Inline the logic (no internal HTTP fetch — saves ~200ms)
+   273→  if (result.sources.length === 0) {
+   274→    try {
+   275→      // Initialize WASM (cached across requests)
+   276→      await initVidlinkWasm();
+   277→      const token = (globalThis as any).getAdv?.(String(tmdbId));
+   278→      if (token) {
+   279→        const apiPath = kind === "tv"
+   280→          ? `/api/b/tv/${tmdbId}/${season}/${episode}/${token}`
+   281→          : `/api/b/movie/${token}`;
+   282→        const apiUrl = `https://vidlink.pro${apiPath}?multiLang=1`;
+   283→        const vlRes = await fetch(apiUrl, {
+   284→          headers: {
+   285→            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+   286→            Accept: "application/json",
+   287→            Referer: `https://vidlink.pro/${kind}/${tmdbId}`,
+   288→          },
+   289→        });
+   290→        const vlText = await vlRes.text();
+   291→        if (vlText !== "null" && vlText.length > 10) {
+   292→          const vlJson = JSON.parse(vlText);
+   293→          const qualities = vlJson?.stream?.qualities || {};
+   294→          for (const [quality, data] of Object.entries(qualities)) {
+   295→            const qData = data as any;
+   296→            if (qData?.url && qData?.type === "mp4") {
+   297→              // Trailer detection via size field
+   298→              const size = Number(qData.size) || 0;
+   299→              if (size > 0 && size < 50_000_000) continue;
+   300→              result.sources.push({
+   301→                quality: `${quality}p`,
+   302→                url: `/api/proxy?url=${encodeURIComponent(qData.url)}`,
+   303→                provider: "vidlink.pro",
+   304→                type: "mp4",
+   305→              });
+   306→            }
+   307→          }
+   308→          // Extract vidlink built-in captions
+   309→          const captions = vlJson?.stream?.captions || [];
+   310→          if (captions.length > 0) {
+   311→            result.subtitles = captions.map((c: any) => ({
+   312→              language: c.language || "Unknown",
+   313→              url: `/api/subtitle?url=${encodeURIComponent(c.url)}`,
+   314→            }));
+   315→          }
+   316→        }
+   317→      }
+   318→    } catch (err) {
+   319→      console.error("[stream] vidlink fetch failed:", err);
+   320→    }
+   321→  }
+   322→
+   323→  // Always include subtitle placeholder (even for vidlink/embed sources).
+   324→  // BUT: if vidlink.pro already returned subtitles, keep those (they're
+   325→  // built-in, same source, timing matches perfectly).
+   326→  if (result.subtitles.length === 0) {
+   327→    result.subtitles = [
+   328→      {
+   329→        language: "Available",
+   330→        url: `/api/stream/${tmdbId}/subtitles?kind=${kind}&season=${season}&episode=${episode}&_=${Date.now()}`,
+   331→      },
+   332→    ];
+   333→  }
+   334→
+   335→  // Last resort: embed iframe (only if both mzfi + vidlink fail)
+   336→  // Try multiple embed providers: vidlink.pro → vidsrc.me → 2embed.cc
+   337→  if (result.sources.length === 0 && !dashSource) {
+   338→    // Use IMDB ID for providers that need it (vidsrc.me, 2embed)
+   339→    const embedId = imdbId || String(tmdbId);
+   340→    result.embedUrl =
+   341→      kind === "tv"
+   342→        ? `https://vidsrc.me/embed/tv/${embedId}/${season}/${episode}`
+   343→        : `https://vidsrc.me/embed/movie/${embedId}`;
+   344→  }
+   345→
+   346→  // Attach DASH source to response (Shaka player picks this up first;
+   347→  // falls back to MP4 sources if DASH unavailable or browser lacks HEVC).
+   348→  result.dashSource = dashSource;
+   349→
+   350→  // CRITICAL: Do NOT cache at edge — mzfi stream URLs expire after ~10min.
+   351→  // If we cache the API response, users get stale URLs → "Playback failed".
+   352→  // Browser cache is OK for instant re-loads, but edge/CDN cache must be off.
+   353→  return NextResponse.json(result, {
+   354→    headers: {
+   355→      "Cache-Control": "no-store, max-age=0",
+   356→    },
+   357→  });
+   358→}
+   359→
+   360→// ─── mzfi.me fetcher (refactored) ──────────────────────────────────
+   361→// Returns play data + subjectId/detailPath/token for downstream
+   362→// subtitle fetching. Uses /subject/search (full catalog) instead of
+   363→// paging /home (limited to ~100 tiles).
+   364→
+   365→async function fetchMzfiStream(
+   366→  title: string,
+   367→  year: string,
+   368→  kind: "movie" | "tv",
+   369→  season: number,
+   370→  episode: number
+   371→): Promise<any | null> {
+   372→  if (!title) return null;
+   373→
+   374→  // Step 1: Get guest token (cached for 1 hour — token itself lasts 90 days)
+   375→  // The /api/stream route kicks off getMzfiToken() in parallel with TMDB
+   376→  // fetch, so by the time we get here, the token is almost always already
+   377→  // in cache (zero network roundtrip). Saves 200-500ms per request.
+   378→  let token: string | null = await getMzfiToken();
+   379→  if (!token) return null;
+   380→
+   381→  // Step 2: Search the FULL catalog (not just /home tiles)
+   382→  // Cache results per (title+year) to avoid rate-limit (429).
+   383→  // Deduplicate concurrent requests for the same key.
+   384→  const cacheKey = `${title.toLowerCase()}|${year}|${kind}`;
+   385→  let subjectId: string | null = null;
+   386→  let detailPath: string | null = null;
+   387→  let subjectType: number | null = null;
+   388→
+   389→  const cached = searchCache.get(cacheKey);
+   390→  const ttl = cached?.isNegative ? NEGATIVE_TTL : POSITIVE_TTL;
+   391→  if (cached && Date.now() - cached.ts < ttl) {
+   392→    if (cached.data) {
+   393→      subjectId = cached.data.subjectId;
+   394→      detailPath = cached.data.detailPath;
+   395→    } else {
+   396→      return null; // negative cache — known not-found (1min TTL)
+   397→    }
+   398→  } else {
+   399→    // Deduplicate: if a search for this key is already in-flight,
+   400→    // await it instead of firing another mzfi API call.
+   401→    let inflight = inflightSearches.get(cacheKey);
+   402→    if (!inflight) {
+   403→      inflight = searchSubject(title, year, token, kind).finally(() => {
+   404→        inflightSearches.delete(cacheKey);
+   405→      });
+   406→      inflightSearches.set(cacheKey, inflight);
+   407→    }
+   408→    const match = await inflight;
+   409→    if (match) {
+   410→      subjectId = match.subjectId;
+   411→      detailPath = match.detailPath;
+   412→      subjectType = match.subjectType;
+   413→      searchCache.set(cacheKey, {
+   414→        data: { subjectId, detailPath },
+   415→        ts: Date.now(),
+   416→        isNegative: false,
+   417→      });
+   418→    } else {
+   419→      // negative cache (1min) — retry sooner in case of transient 429
+   420→      searchCache.set(cacheKey, { data: null, ts: Date.now(), isNegative: true });
+   421→      return null;
+   422→    }
+   423→  }
+   424→
+   425→  // Step 3: Call /subject/play with CORRECT se/ep params.
+   426→  // CRITICAL FIX: movies require se=0&ep=0 (not se=1&ep=1) — verified live.
+   427→  // CRITICAL FIX: brackets in supportCodecs[h264] MUST be URL-encoded as
+   428→  // %5Bh264%5D — raw brackets cause the BFF to return an empty response,
+   429→  // which looked like "VIP-locked" but was actually a malformed URL bug.
+   430→  // RETRY: the BFF sometimes returns vipLocked=true + empty stream URLs
+   431→  // on the first call (anti-bot / cold-token behavior). A single retry
+   432→  // with a fresh token typically returns vipLocked=false + real URLs.
+   433→  const seParam = kind === "tv" ? season : 0;
+   434→  const epParam = kind === "tv" ? episode : 0;
+   435→
+   436→  const buildPlayUrl = (sid: string, path: string) =>
+   437→    `https://mzfi.me/wefeed-h5api-bff/subject/play?subjectId=${sid}` +
+   438→    `&se=${seParam}&ep=${epParam}&detailPath=${path}` +
+   439→    `&streamSignType=1&supportCodecs%5Bh264%5D=1`;
+   440→
+   441→  const playHeaders = (sid: string, path: string, tok: string) => ({
+   442→    ...COMMON_HEADERS,
+   443→    Authorization: `Bearer ${tok}`,
+   444→    Referer: `https://mzfi.me/spa/videoPlayPage/movies/${path}?id=${sid}`,
+   445→  });
+   446→
+   447→  // Attempt 1
+   448→  let playRes = await fetch(buildPlayUrl(subjectId, detailPath), {
+   449→    headers: playHeaders(subjectId, detailPath, token),
+   450→  });
+   451→  let playData = playRes.ok ? await playRes.json() : null;
+   452→  let data = playData?.data;
+   453→
+   454→  // Retry logic: if first attempt returned vip-locked streams or no
+   455→  // playable URLs, mint a fresh token and try once more. This handles
+   456→  // the transient "vipLocked:true + empty url" anti-bot behavior.
+   457→  const hasPlayableStream = (d: any) =>
+   458→    d?.streams?.some((s: any) => s.url && !s.vipLocked && s.format === "MP4");
+   459→
+   460→  if (!hasPlayableStream(data)) {
+   461→    // Brief delay before retry (anti-abuse cooldown)
+   462→    await new Promise((r) => setTimeout(r, 800));
+   463→    // Invalidate cached token — vip-locked response suggests the cached
+   464→    // token may be flagged. Force re-mint by clearing cache before retry.
+   465→    cachedToken = null;
+   466→    inflightTokenRequest = null;
+   467→    const retryToken = await getMzfiToken();
+   468→    if (retryToken) {
+   469→      playRes = await fetch(buildPlayUrl(subjectId, detailPath), {
+   470→        headers: playHeaders(subjectId, detailPath, retryToken),
+   471→      });
+   472→      if (playRes.ok) {
+   473→        playData = await playRes.json();
+   474→        if (playData?.data) {
+   475→          data = playData.data;
+   476→          token = retryToken; // use fresh token for subtitle fetch too
+   477→        }
+   478→      }
+   479→    }
+   480→  }
+   481→
+   482→  if (!data) return null;
+   483→
+   484→  // Attach context for downstream subtitle fetch
+   485→  data._subjectId = subjectId;
+   486→  data._detailPath = detailPath;
+   487→  data._token = token;
+   488→  data._subjectType = subjectType;
+   489→  return data;
+   490→}
+   491→
+   492→// ─── Search the aoneroom BFF catalog by title + year ───────────────
+   493→// Returns the best matching subject with hasResource:true.
+   494→// subjectType: 1 = movie, 2 = series/anime (per aoneroom convention).
+   495→//
+   496→// Matching strategy (multi-pass with progressive loosening):
+   497→// 1. Normalized exact title + exact year
+   498→// 2. Normalized exact title + year ±1 (release vs streaming date)
+   499→// 3. Normalized contains + year ±1
+   500→// 4. Any hasResource (last resort, year ignored)
+   501→//
+   502→// "Normalized" = lowercase + strip all non-alphanumeric chars.
+   503→// This handles punctuation differences like "Avatar: The Way of Water" (TMDB)
+   504→// vs "Avatar - The Way Of Water" (mzfi) → both normalize to "avatarthewayofwater".
+   505→
+   506→function normalizeTitle(s: string): string {
+   507→  return (s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+   508→}
+   509→
+   510→function yearMatch(itemYear: string, targetYear: string, tolerance: number): boolean {
+   511→  if (!targetYear || !itemYear) return true; // no year to compare → accept
+   512→  const diff = Math.abs(Number(itemYear) - Number(targetYear));
+   513→  return diff <= tolerance;
+   514→}
+   515→
+   516→async function searchSubject(
+   517→  title: string,
+   518→  year: string,
+   519→  token: string,
+   520→  kind: "movie" | "tv"
+   521→): Promise<SubjectMatch & { subjectType: number } | null> {
+   522→  // Retry on 429 (rate-limit) with exponential backoff.
+   523→  // mzfi BFF returns 429 when too many requests hit the same token.
+   524→  let searchRes: Response | null = null;
+   525→  for (let attempt = 0; attempt < 3; attempt++) {
+   526→    searchRes = await fetch(
+   527→      "https://mzfi.me/wefeed-h5api-bff/subject/search",
+   528→      {
+   529→        method: "POST",
+   530→        headers: {
+   531→          ...COMMON_HEADERS,
+   532→          Authorization: `Bearer ${token}`,
+   533→          "Content-Type": "application/json",
+   534→          Referer: "https://mzfi.me/",
+   535→        },
+   536→        body: JSON.stringify({ keyword: title, page: 1, perPage: 20 }),
+   537→      }
+   538→    );
+   539→    if (searchRes.status !== 429) break;
+   540→    // 429 — wait 500ms, 1s, 2s before retry
+   541→    await new Promise((r) => setTimeout(r, 500 * Math.pow(2, attempt)));
+   542→  }
+   543→  if (!searchRes || !searchRes.ok) return null;
+   544→  const searchData = await searchRes.json();
+   545→  const items: any[] = searchData?.data?.items || [];
+   546→
+   547→  const normTitle = normalizeTitle(title);
+   548→
+   549→  const pick = (item: any) => ({
+   550→    subjectId: item.subjectId,
+   551→    detailPath: item.detailPath,
+   552→    subjectType: item.subjectType,
+   553→  });
+   554→
+   555→  // Pass 1: normalized exact title + exact year
+   556→  for (const item of items) {
+   557→    if (!item.hasResource) continue;
+   558→    const itemNorm = normalizeTitle(item.title || "");
+   559→    const itemYear = item.releaseDate ? String(item.releaseDate).slice(0, 4) : "";
+   560→    if (itemNorm === normTitle && itemNorm !== "" && yearMatch(itemYear, year, 0)) {
+   561→      return pick(item);
+   562→    }
+   563→  }
+   564→
+   565→  // Pass 2: normalized exact title + year ±1 (release vs streaming date)
+   566→  for (const item of items) {
+   567→    if (!item.hasResource) continue;
+   568→    const itemNorm = normalizeTitle(item.title || "");
+   569→    const itemYear = item.releaseDate ? String(item.releaseDate).slice(0, 4) : "";
+   570→    if (itemNorm === normTitle && itemNorm !== "" && yearMatch(itemYear, year, 1)) {
+   571→      return pick(item);
+   572→    }
+   573→  }
+   574→
+   575→  // Pass 3: normalized contains (either direction) + year ±1
+   576→  for (const item of items) {
+   577→    if (!item.hasResource) continue;
+   578→    const itemNorm = normalizeTitle(item.title || "");
+   579→    const itemYear = item.releaseDate ? String(item.releaseDate).slice(0, 4) : "";
+   580→    if (
+   581→      itemNorm !== "" &&
+   582→      (itemNorm.includes(normTitle) || normTitle.includes(itemNorm)) &&
+   583→      yearMatch(itemYear, year, 1)
+   584→    ) {
+   585→      return pick(item);
+   586→    }
+   587→  }
+   588→
+   589→  // Pass 4: best prefix match — STRICT threshold to avoid false positives.
+   590→  // Require score >= 80% of query length AND year within ±2.
+   591→  // Without this, "Vision Quest" (1985) would match "Visions" (2025) —
+   592→  // different movie! Better to return null (embed fallback) than play
+   593→  // the WRONG movie. Also prefer items whose subjectType matches kind.
+   594→  const minScore = Math.ceil(normTitle.length * 0.8);
+   595→  let best: any = null;
+   596→  let bestScore = -1;
+   597→  for (const item of items) {
+   598→    if (!item.hasResource) continue;
+   599→    const itemNorm = normalizeTitle(item.title || "");
+   600→    const itemYear = item.releaseDate ? String(item.releaseDate).slice(0, 4) : "";
+   601→    // Require year within ±2 (some old movies have wrong metadata)
+   602→    if (!yearMatch(itemYear, year, 2)) continue;
+   603→    const shorter = Math.min(itemNorm.length, normTitle.length);
+   604→    let score = 0;
+   605→    for (let i = 0; i < shorter; i++) {
+   606→      if (itemNorm[i] === normTitle[i]) score++;
+   607→      else break;
+   608→    }
+   609→    if (score < minScore) continue;
+   610→    // Prefer same subjectType (1=movie for movie queries, 2=series/anime for TV)
+   611→    const expectedType = kind === "tv" ? 2 : 1;
+   612→    const typeBonus = item.subjectType === expectedType ? 100 : 0;
+   613→    const adjustedScore = score + typeBonus;
+   614→    if (adjustedScore > bestScore) {
+   615→      bestScore = adjustedScore;
+   616→      best = item;
+   617→    }
+   618→  }
+   619→  if (best) return pick(best);
+   620→
+   621→  return null;
+   622→}
+   623→
+   624→// ─── Fetch subtitle URLs (SRT format) from aoneroom ───────────────
+   625→async function fetchMzfiSubtitles(
+   626→  subjectId: string,
+   627→  detailPath: string,
+   628→  streamId: string,
+   629→  token: string
+   630→): Promise<Array<{ language: string; url: string }>> {
+   631→  const capRes = await fetch(
+   632→    `https://mzfi.me/wefeed-h5api-bff/subject/caption?format=MP4&id=${streamId}&subjectId=${subjectId}&detailPath=${detailPath}`,
+   633→    {
+   634→      headers: {
+   635→        ...COMMON_HEADERS,
+   636→        Authorization: `Bearer ${token}`,
+   637→        Referer: "https://mzfi.me/",
+   638→      },
+   639→    }
+   640→  );
+   641→
+   642→  if (!capRes.ok) return [];
+   643→  const capData = await capRes.json();
+   644→  const captions = capData?.data?.captions || [];
+   645→  return captions.map((c: any) => ({
+   646→    language: c.lanName || c.lan || "Unknown",
+   647→    url: c.url,
+   648→  }));
+   649→}
+   650→
+   651→// ─── vidlink.pro WASM initialization (cached across requests) ───
+   652→let wasmInitPromise: Promise<void> | null = null;
+   653→
+   654→async function initVidlinkWasm(): Promise<void> {
+   655→  if (wasmInitPromise) return wasmInitPromise;
+   656→  wasmInitPromise = (async () => {
+   657→    const fs = await import("fs");
+   658→    const path = await import("path");
+   659→    const bridgeCode = fs.readFileSync(
+   660→      path.join(process.cwd(), "lib/vidlink-wasm/wasm-bridge.js"),
+   661→      "utf8"
+   662→    );
+   663→    (globalThis as any).window = globalThis;
+   664→    if (!(globalThis as any).document || typeof (globalThis as any).document.querySelector !== 'function') {
+   665→      (globalThis as any).document = {
+   666→        createElement: () => ({ style: {}, appendChild: () => {}, querySelector: () => null, querySelectorAll: () => [] }),
+   667→        getElementById: () => null, getElementsByTagName: () => [],
+   668→        querySelector: () => null, querySelectorAll: () => [],
+   669→        body: { appendChild: () => {} }, head: { appendChild: () => {} },
+   670→      };
+   671→    }
+   672→    try {
+   673→      Object.defineProperty(globalThis, 'navigator', {
+   674→        value: { userAgent: 'node', plugins: { namedItem: () => null } },
+   675→        writable: true, configurable: true,
+   676→      });
+   677→    } catch {}
+   678→    if (!(globalThis as any).location) {
+   679→      (globalThis as any).location = { protocol: 'https:', hostname: 'localhost', origin: 'https://localhost', href: 'https://localhost/', pathname: '/', search: '', hash: '' };
+   680→    }
+   681→    eval(bridgeCode);
+   682→    const sodium = (await import("libsodium-wrappers")).default;
+   683→    await sodium.ready;
+   684→    (globalThis as any).sodium = sodium;
+   685→    const wasmBuffer = fs.readFileSync(path.join(process.cwd(), "lib/vidlink-wasm/fu.wasm"));
+   686→    const dm = new (globalThis as any).Dm();
+   687→    const { instance } = await WebAssembly.instantiate(wasmBuffer, dm.importObject);
+   688→    dm.run(instance);
+   689→    await new Promise((r) => setTimeout(r, 2000));
+   690→  })();
+   691→  return wasmInitPromise;
+   692→}
+   693→

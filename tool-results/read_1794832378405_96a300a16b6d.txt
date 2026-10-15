@@ -1,0 +1,650 @@
+     1→# Typography
+     2→
+     3→> Source: <https://developer.apple.com/design/human-interface-guidelines/typography>
+     4→> Section: Foundations
+     5→> Platforms covered: iOS, iPadOS, macOS (guidance specific to tvOS, visionOS, watchOS omitted)
+     6→> Last change on Apple's site: 2025-12-16 (Added emphasized weights to the Dynamic Type style specifications for each platform.)
+     7→
+     8→Your typographic choices can help you display legible text, convey an information hierarchy, communicate important content, and express your brand or style.
+     9→
+    10→---
+    11→
+    12→## Ensuring legibility
+    13→
+    14→**Use font sizes that most people can read easily.** People need to be able to read your content at various viewing distances and under a variety of conditions. Follow the recommended default and minimum text sizes for each platform — for both custom and system fonts — to ensure your text is legible on all devices. Keep in mind that font weight can also impact how easy text is to read. If you use a custom font with a thin weight, aim for larger than the recommended sizes to increase legibility.
+    15→
+    16→| Platform | Default size | Minimum size |
+    17→| --- | --- | --- |
+    18→| iOS, iPadOS | 17 pt | 11 pt |
+    19→| macOS | 13 pt | 10 pt |
+    20→
+    21→**Test legibility in different contexts.** For example, you need to test game text for legibility on each platform on which your game runs. If testing shows that some of your text is difficult to read, consider using a larger type size, increasing contrast by modifying the text or background colors, or using typefaces designed for optimized legibility, like the system fonts.
+    22→
+    23→**In general, avoid light font weights.** For example, if you’re using system-provided fonts, prefer Regular, Medium, Semibold, or Bold font weights, and avoid Ultralight, Thin, and Light font weights, which can be difficult to see, especially when text is small.
+    24→
+    25→## Conveying hierarchy
+    26→
+    27→**Adjust font weight, size, and color as needed to emphasize important information and help people visualize hierarchy.** Be sure to maintain the relative hierarchy and visual distinction of text elements when people adjust text sizes.
+    28→
+    29→**Minimize the number of typefaces you use, even in a highly customized interface.** Mixing too many different typefaces can obscure your information hierarchy and hinder readability, in addition to making an interface feel internally inconsistent or poorly designed.
+    30→
+    31→**Prioritize important content when responding to text-size changes.** Not all content is equally important. When someone chooses a larger text size, they typically want to make the content they care about easier to read; they don’t always want to increase the size of every word on the screen. For example, when people increase text size to read the content in a tabbed window, they don’t expect the tab titles to increase in size. Similarly, in a game, people are often more interested in a character’s dialog than in transient hit-damage values.
+    32→
+    33→## Using system fonts
+    34→
+    35→Apple provides two typeface families that support an extensive range of weights, sizes, styles, and languages.
+    36→
+    37→**San Francisco (SF)** is a sans serif typeface family that includes the SF Pro, SF Compact, SF Arabic, SF Armenian, SF Georgian, SF Hebrew, and SF Mono variants.
+    38→
+    39→The system also offers SF Pro, SF Compact, SF Arabic, SF Armenian, SF Georgian, and SF Hebrew in rounded variants you can use to coordinate text with the appearance of soft or rounded UI elements, or to provide an alternative typographic voice.
+    40→
+    41→**New York (NY)** is a serif typeface family designed to work well by itself and alongside the SF fonts.
+    42→
+    43→You can download the San Francisco and New York fonts [here](https://developer.apple.com/fonts/).
+    44→
+    45→The system provides the SF and NY fonts in the *variable* font format, which combines different font styles together in one file, and supports interpolation between styles to create intermediate ones.
+    46→
+    47→> **Note:** Variable fonts support *optical sizing*, which refers to the adjustment of different typographic designs to fit different sizes. On all platforms, the system fonts support *dynamic optical sizes*, which merge discrete optical sizes (like Text and Display) and weights into a single, continuous design, letting the system interpolate each glyph or letterform to produce a structure that’s precisely adapted to the point size. With dynamic optical sizes, you don’t need to use discrete optical sizes unless you’re working with a design tool that doesn’t support all the features of the variable font format.
+    48→
+    49→To help you define visual hierarchies and create clear and legible designs in many different sizes and contexts, the system fonts are available in a variety of weights, ranging from Ultralight to Black, and — in the case of SF — several widths, including Condensed and Expanded. Because SF Symbols use equivalent weights, you can achieve precise weight matching between symbols and adjacent text, regardless of the size or style you choose.
+    50→
+    51→> **Note:** [SF Symbols](sf-symbols.md) provides a comprehensive library of symbols that integrate seamlessly with the San Francisco system font, automatically aligning with text in all weights and sizes. Consider using symbols when you need to convey a concept or depict an object, especially within text.
+    52→
+    53→The system defines a set of typographic attributes — called text styles — that work with both typeface families. A *text style* specifies a combination of font weight, point size, and leading values for each text size. For example, the *body* text style uses values that support a comfortable reading experience over multiple lines of text, while the *headline* style assigns a font size and weight that help distinguish a heading from surrounding content. Taken together, the text styles form a typographic hierarchy you can use to express the different levels of importance in your content. Text styles also allow text to scale proportionately when people change the system’s text size or make accessibility adjustments, like turning on Larger Text in Accessibility settings.
+    54→
+    55→**Consider using the built-in text styles.** The system-defined text styles give you a convenient and consistent way to convey your information hierarchy through font size and weight. Using text styles with the system fonts also ensures support for Dynamic Type and larger accessibility type sizes (where available), which let people choose the text size that works for them. For guidance, see [Supporting Dynamic Type](#supporting-dynamic-type).
+    56→
+    57→**Modify the built-in text styles if necessary.** System APIs define font adjustments — called *symbolic traits* — that let you modify some aspects of a text style. For example, the bold trait adds weight to text, letting you create another level of hierarchy. You can also use symbolic traits to adjust leading if you need to improve readability or conserve space. For example, when you display text in wide columns or long passages, more space between lines (*loose leading*) can make it easier for people to keep their place while moving from one line to the next. Conversely, if you need to display multiple lines of text in an area where height is constrained — for example, in a list row — decreasing the space between lines (*tight leading*) can help the text fit well. If you need to display three or more lines of text, avoid tight leading even in areas where height is limited. For developer guidance, see [leading(_:)](https://developer.apple.com/documentation/swiftui/font/leading(_:)).
+    58→
+    59→> **Developer note:** You can use the constants defined in [Font.Design](https://developer.apple.com/documentation/swiftui/font/design) to access all system fonts — don’t embed system fonts in your app or game. For example, use [Font.Design.default](https://developer.apple.com/documentation/swiftui/font/design/default) to get the system font on all platforms; use [Font.Design.serif](https://developer.apple.com/documentation/swiftui/font/design/serif) to get the New York font.
+    60→
+    61→**If necessary, adjust tracking in interface mockups.** In a running app, the system font dynamically adjusts tracking at every point size. To produce an accurate interface mockup of an interface that uses the variable system fonts, you don’t have to choose a discrete optical size at certain point sizes, but you might need to adjust the tracking. For guidance, see [Tracking values](#tracking-values).
+    62→
+    63→## Using custom fonts
+    64→
+    65→**Make sure custom fonts are legible.** People need to be able to read your custom font easily at various viewing distances and under a variety of conditions. While using a custom font, be guided by the recommended minimum font sizes for various styles and weights in [Specifications](#specifications).
+    66→
+    67→**Implement accessibility features for custom fonts.** System fonts automatically support Dynamic Type (where available) and respond when people turn on accessibility features, such as Bold Text. If you use a custom font, make sure it implements the same behaviors. For developer guidance, see [Applying custom fonts to text](https://developer.apple.com/documentation/swiftui/applying-custom-fonts-to-text). In a Unity-based game, you can use [Apple’s Unity plug-ins](https://github.com/apple/unityplugins) to support Dynamic Type. If the plug-in isn’t appropriate for your game, be sure to let players adjust text size in other ways.
+    68→
+    69→## Supporting Dynamic Type
+    70→
+    71→Dynamic Type is a system-level feature in iOS, iPadOS, tvOS, visionOS, and watchOS that lets people adjust the size of visible text on their device to ensure readability and comfort. For related guidance, see [Accessibility](accessibility.md).
+    72→
+    73→For a list of available Dynamic Type sizes, see [Specifications](#specifications). You can also download Dynamic Type size tables in the [Apple Design Resources](https://developer.apple.com/design/resources/) for each platform.
+    74→
+    75→For developer guidance, see [Text input and output](https://developer.apple.com/documentation/swiftui/text-input-and-output). To support Dynamic Type in Unity-based games, use [Apple’s Unity plug-ins](https://github.com/apple/unityplugins).
+    76→
+    77→**Make sure your app’s layout adapts to all font sizes.** Verify that your design scales, and that text and glyphs are legible at all font sizes. On iPhone or iPad, turn on Larger Accessibility Text Sizes in Settings > Accessibility > Display & Text Size > Larger Text, and confirm that your app remains comfortably readable.
+    78→
+    79→**Increase the size of meaningful interface icons as font size increases.** If you use interface icons to communicate important information, make sure they’re easy to view at larger font sizes too. When you use [SF Symbols](sf-symbols.md), you get icons that scale automatically with Dynamic Type size changes.
+    80→
+    81→**Keep text truncation to a minimum as font size increases.** In general, aim to display as much useful text at the largest accessibility font size as you do at the largest standard font size. Avoid truncating text in scrollable regions unless people can open a separate view to read the rest of the content. You can prevent text truncation in a label by configuring it to use as many lines as needed to display a useful amount of text. For developer guidance, see [numberOfLines](https://developer.apple.com/documentation/uikit/uilabel/numberoflines).
+    82→
+    83→**Consider adjusting your layout at large font sizes.** When font size increases in a horizontally constrained context, inline items (like glyphs and timestamps) and container boundaries can crowd text and cause truncation or overlapping. To improve readability, consider using a stacked layout where text appears above secondary items. Multicolumn text can also be less readable at large sizes due to horizontal space constraints. Reduce the number of columns when the font size increases to avoid truncation and enhance readability. For developer guidance, see [isAccessibilityCategory](https://developer.apple.com/documentation/uikit/uicontentsizecategory/isaccessibilitycategory).
+    84→
+    85→**Maintain a consistent information hierarchy regardless of the current font size.** For example, keep primary elements toward the top of a view even when the font size is very large, so that people don’t lose track of these elements.
+    86→
+    87→## Platform considerations
+    88→
+    89→### Mobile (iOS, iPadOS)
+    90→
+    91→SF Pro is the system font in iOS and iPadOS. iOS and iPadOS apps can also use NY.
+    92→
+    93→### Desktop (macOS)
+    94→
+    95→SF Pro is the system font in macOS. NY is available for Mac apps built with Mac Catalyst. macOS doesn’t support Dynamic Type.
+    96→
+    97→**When necessary, use dynamic system font variants to match the text in standard controls.** Dynamic system font variants give your text the same look and feel of the text that appears in system-provided controls. Use the variants listed below to achieve a look that’s consistent with other apps on the platform.
+    98→
+    99→| Dynamic font variant | API |
+   100→| --- | --- |
+   101→| Control content | [controlContentFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/controlcontentfont(ofsize:)) |
+   102→| Label | [labelFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/labelfont(ofsize:)) |
+   103→| Menu | [menuFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/menufont(ofsize:)) |
+   104→| Menu bar | [menuBarFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/menubarfont(ofsize:)) |
+   105→| Message | [messageFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/messagefont(ofsize:)) |
+   106→| Palette | [paletteFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/palettefont(ofsize:)) |
+   107→| Title | [titleBarFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/titlebarfont(ofsize:)) |
+   108→| Tool tips | [toolTipsFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/tooltipsfont(ofsize:)) |
+   109→| Document text (user) | [userFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/userfont(ofsize:)) |
+   110→| Monospaced document text (user fixed pitch) | [userFixedPitchFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/userfixedpitchfont(ofsize:)) |
+   111→| Bold system font | [boldSystemFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/boldsystemfont(ofsize:)) |
+   112→| System font | [systemFont(ofSize:)](https://developer.apple.com/documentation/appkit/nsfont/systemfont(ofsize:)) |
+   113→
+   114→## Specifications
+   115→
+   116→You can display emphasized variants of system text styles using symbolic traits. In SwiftUI, use the [bold()](https://developer.apple.com/documentation/swiftui/text/bold()) modifier; in UIKit, use [traitBold](https://developer.apple.com/documentation/uikit/uifontdescriptor/symbolictraits-swift.struct/traitbold) in the [UIFontDescriptor](https://developer.apple.com/documentation/uikit/uifontdescriptor) API. The emphasized weights can be medium, semibold, bold, or heavy. The following specifications include the emphasized weight for each text style.
+   117→
+   118→### iOS, iPadOS Dynamic Type sizes
+   119→
+   120→#### xSmall
+   121→
+   122→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   123→| --- | --- | --- | --- | --- |
+   124→| Large Title | Regular | 31 | 38 | Bold |
+   125→| Title 1 | Regular | 25 | 31 | Bold |
+   126→| Title 2 | Regular | 19 | 24 | Bold |
+   127→| Title 3 | Regular | 17 | 22 | Semibold |
+   128→| Headline | Semibold | 14 | 19 | Semibold |
+   129→| Body | Regular | 14 | 19 | Semibold |
+   130→| Callout | Regular | 13 | 18 | Semibold |
+   131→| Subhead | Regular | 12 | 16 | Semibold |
+   132→| Footnote | Regular | 12 | 16 | Semibold |
+   133→| Caption 1 | Regular | 11 | 13 | Semibold |
+   134→| Caption 2 | Regular | 11 | 13 | Semibold |
+   135→
+   136→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   137→
+   138→#### Small
+   139→
+   140→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   141→| --- | --- | --- | --- | --- |
+   142→| Large Title | Regular | 32 | 39 | Bold |
+   143→| Title 1 | Regular | 26 | 32 | Bold |
+   144→| Title 2 | Regular | 20 | 25 | Bold |
+   145→| Title 3 | Regular | 18 | 23 | Semibold |
+   146→| Headline | Semibold | 15 | 20 | Semibold |
+   147→| Body | Regular | 15 | 20 | Semibold |
+   148→| Callout | Regular | 14 | 19 | Semibold |
+   149→| Subhead | Regular | 13 | 18 | Semibold |
+   150→| Footnote | Regular | 12 | 16 | Semibold |
+   151→| Caption 1 | Regular | 11 | 13 | Semibold |
+   152→| Caption 2 | Regular | 11 | 13 | Semibold |
+   153→
+   154→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   155→
+   156→#### Medium
+   157→
+   158→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   159→| --- | --- | --- | --- | --- |
+   160→| Large Title | Regular | 33 | 40 | Bold |
+   161→| Title 1 | Regular | 27 | 33 | Bold |
+   162→| Title 2 | Regular | 21 | 26 | Bold |
+   163→| Title 3 | Regular | 19 | 24 | Semibold |
+   164→| Headline | Semibold | 16 | 21 | Semibold |
+   165→| Body | Regular | 16 | 21 | Semibold |
+   166→| Callout | Regular | 15 | 20 | Semibold |
+   167→| Subhead | Regular | 14 | 19 | Semibold |
+   168→| Footnote | Regular | 12 | 16 | Semibold |
+   169→| Caption 1 | Regular | 11 | 13 | Semibold |
+   170→| Caption 2 | Regular | 11 | 13 | Semibold |
+   171→
+   172→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   173→
+   174→#### Large (default)
+   175→
+   176→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   177→| --- | --- | --- | --- | --- |
+   178→| Large Title | Regular | 34 | 41 | Bold |
+   179→| Title 1 | Regular | 28 | 34 | Bold |
+   180→| Title 2 | Regular | 22 | 28 | Bold |
+   181→| Title 3 | Regular | 20 | 25 | Semibold |
+   182→| Headline | Semibold | 17 | 22 | Semibold |
+   183→| Body | Regular | 17 | 22 | Semibold |
+   184→| Callout | Regular | 16 | 21 | Semibold |
+   185→| Subhead | Regular | 15 | 20 | Semibold |
+   186→| Footnote | Regular | 13 | 18 | Semibold |
+   187→| Caption 1 | Regular | 12 | 16 | Semibold |
+   188→| Caption 2 | Regular | 11 | 13 | Semibold |
+   189→
+   190→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   191→
+   192→#### xLarge
+   193→
+   194→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   195→| --- | --- | --- | --- | --- |
+   196→| Large Title | Regular | 36 | 43 | Bold |
+   197→| Title 1 | Regular | 30 | 37 | Bold |
+   198→| Title 2 | Regular | 24 | 30 | Bold |
+   199→| Title 3 | Regular | 22 | 28 | Semibold |
+   200→| Headline | Semibold | 19 | 24 | Semibold |
+   201→| Body | Regular | 19 | 24 | Semibold |
+   202→| Callout | Regular | 18 | 23 | Semibold |
+   203→| Subhead | Regular | 17 | 22 | Semibold |
+   204→| Footnote | Regular | 15 | 20 | Semibold |
+   205→| Caption 1 | Regular | 14 | 19 | Semibold |
+   206→| Caption 2 | Regular | 13 | 18 | Semibold |
+   207→
+   208→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   209→
+   210→#### xxLarge
+   211→
+   212→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   213→| --- | --- | --- | --- | --- |
+   214→| Large Title | Regular | 38 | 46 | Bold |
+   215→| Title 1 | Regular | 32 | 39 | Bold |
+   216→| Title 2 | Regular | 26 | 32 | Bold |
+   217→| Title 3 | Regular | 24 | 30 | Semibold |
+   218→| Headline | Semibold | 21 | 26 | Semibold |
+   219→| Body | Regular | 21 | 26 | Semibold |
+   220→| Callout | Regular | 20 | 25 | Semibold |
+   221→| Subhead | Regular | 19 | 24 | Semibold |
+   222→| Footnote | Regular | 17 | 22 | Semibold |
+   223→| Caption 1 | Regular | 16 | 21 | Semibold |
+   224→| Caption 2 | Regular | 15 | 20 | Semibold |
+   225→
+   226→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   227→
+   228→#### xxxLarge
+   229→
+   230→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   231→| --- | --- | --- | --- | --- |
+   232→| Large Title | Regular | 40 | 48 | Bold |
+   233→| Title 1 | Regular | 34 | 41 | Bold |
+   234→| Title 2 | Regular | 28 | 34 | Bold |
+   235→| Title 3 | Regular | 26 | 32 | Semibold |
+   236→| Headline | Semibold | 23 | 29 | Semibold |
+   237→| Body | Regular | 23 | 29 | Semibold |
+   238→| Callout | Regular | 22 | 28 | Semibold |
+   239→| Subhead | Regular | 21 | 28 | Semibold |
+   240→| Footnote | Regular | 19 | 24 | Semibold |
+   241→| Caption 1 | Regular | 18 | 23 | Semibold |
+   242→| Caption 2 | Regular | 17 | 22 | Semibold |
+   243→
+   244→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   245→
+   246→### iOS, iPadOS larger accessibility type sizes
+   247→
+   248→#### AX1
+   249→
+   250→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   251→| --- | --- | --- | --- | --- |
+   252→| Large Title | Regular | 44 | 52 | Bold |
+   253→| Title 1 | Regular | 38 | 46 | Bold |
+   254→| Title 2 | Regular | 34 | 41 | Bold |
+   255→| Title 3 | Regular | 31 | 38 | Semibold |
+   256→| Headline | Semibold | 28 | 34 | Semibold |
+   257→| Body | Regular | 28 | 34 | Semibold |
+   258→| Callout | Regular | 26 | 32 | Semibold |
+   259→| Subhead | Regular | 25 | 31 | Semibold |
+   260→| Footnote | Regular | 23 | 29 | Semibold |
+   261→| Caption 1 | Regular | 22 | 28 | Semibold |
+   262→| Caption 2 | Regular | 20 | 25 | Semibold |
+   263→
+   264→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   265→
+   266→#### AX2
+   267→
+   268→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   269→| --- | --- | --- | --- | --- |
+   270→| Large Title | Regular | 48 | 57 | Bold |
+   271→| Title 1 | Regular | 43 | 51 | Bold |
+   272→| Title 2 | Regular | 39 | 47 | Bold |
+   273→| Title 3 | Regular | 37 | 44 | Semibold |
+   274→| Headline | Semibold | 33 | 40 | Semibold |
+   275→| Body | Regular | 33 | 40 | Semibold |
+   276→| Callout | Regular | 32 | 39 | Semibold |
+   277→| Subhead | Regular | 30 | 37 | Semibold |
+   278→| Footnote | Regular | 27 | 33 | Semibold |
+   279→| Caption 1 | Regular | 26 | 32 | Semibold |
+   280→| Caption 2 | Regular | 24 | 30 | Semibold |
+   281→
+   282→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   283→
+   284→#### AX3
+   285→
+   286→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   287→| --- | --- | --- | --- | --- |
+   288→| Large Title | Regular | 52 | 61 | Bold |
+   289→| Title 1 | Regular | 48 | 57 | Bold |
+   290→| Title 2 | Regular | 44 | 52 | Bold |
+   291→| Title 3 | Regular | 43 | 51 | Semibold |
+   292→| Headline | Semibold | 40 | 48 | Semibold |
+   293→| Body | Regular | 40 | 48 | Semibold |
+   294→| Callout | Regular | 38 | 46 | Semibold |
+   295→| Subhead | Regular | 36 | 43 | Semibold |
+   296→| Footnote | Regular | 33 | 40 | Semibold |
+   297→| Caption 1 | Regular | 32 | 39 | Semibold |
+   298→| Caption 2 | Regular | 29 | 35 | Semibold |
+   299→
+   300→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   301→
+   302→#### AX4
+   303→
+   304→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   305→| --- | --- | --- | --- | --- |
+   306→| Large Title | Regular | 56 | 66 | Bold |
+   307→| Title 1 | Regular | 53 | 62 | Bold |
+   308→| Title 2 | Regular | 50 | 59 | Bold |
+   309→| Title 3 | Regular | 49 | 58 | Semibold |
+   310→| Headline | Semibold | 47 | 56 | Semibold |
+   311→| Body | Regular | 47 | 56 | Semibold |
+   312→| Callout | Regular | 44 | 52 | Semibold |
+   313→| Subhead | Regular | 42 | 50 | Semibold |
+   314→| Footnote | Regular | 38 | 46 | Semibold |
+   315→| Caption 1 | Regular | 37 | 44 | Semibold |
+   316→| Caption 2 | Regular | 34 | 41 | Semibold |
+   317→
+   318→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   319→
+   320→#### AX5
+   321→
+   322→| Style | Weight | Size (points) | Leading (points) | Emphasized weight |
+   323→| --- | --- | --- | --- | --- |
+   324→| Large Title | Regular | 60 | 70 | Bold |
+   325→| Title 1 | Regular | 58 | 68 | Bold |
+   326→| Title 2 | Regular | 56 | 66 | Bold |
+   327→| Title 3 | Regular | 55 | 65 | Semibold |
+   328→| Headline | Semibold | 53 | 62 | Semibold |
+   329→| Body | Regular | 53 | 62 | Semibold |
+   330→| Callout | Regular | 51 | 60 | Semibold |
+   331→| Subhead | Regular | 49 | 58 | Semibold |
+   332→| Footnote | Regular | 44 | 52 | Semibold |
+   333→| Caption 1 | Regular | 43 | 51 | Semibold |
+   334→| Caption 2 | Regular | 40 | 48 | Semibold |
+   335→
+   336→*Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   337→
+   338→### macOS built-in text styles
+   339→
+   340→| Text style | Weight | Size (points) | Line height (points) | Emphasized weight |
+   341→| --- | --- | --- | --- | --- |
+   342→| Large Title | Regular | 26 | 32 | Bold |
+   343→| Title 1 | Regular | 22 | 26 | Bold |
+   344→| Title 2 | Regular | 17 | 22 | Bold |
+   345→| Title 3 | Regular | 15 | 20 | Semibold |
+   346→| Headline | Bold | 13 | 16 | Heavy |
+   347→| Body | Regular | 13 | 16 | Semibold |
+   348→| Callout | Regular | 12 | 15 | Semibold |
+   349→| Subheadline | Regular | 11 | 14 | Semibold |
+   350→| Footnote | Regular | 10 | 13 | Semibold |
+   351→| Caption 1 | Regular | 10 | 13 | Medium |
+   352→| Caption 2 | Medium | 10 | 13 | Semibold |
+   353→
+   354→*Point size based on image resolution of 144 ppi for @2x designs.*
+   355→
+   356→### Tracking values
+   357→
+   358→#### iOS, iPadOS, visionOS tracking values
+   359→
+   360→##### SF Pro
+   361→
+   362→| Size (points) | Tracking (1/1000 em) | Tracking (points) |
+   363→| --- | --- | --- |
+   364→| 6 | +41 | +0.24 |
+   365→| 7 | +34 | +0.23 |
+   366→| 8 | +26 | +0.21 |
+   367→| 9 | +19 | +0.17 |
+   368→| 10 | +12 | +0.12 |
+   369→| 11 | +6 | +0.06 |
+   370→| 12 | 0 | 0.0 |
+   371→| 13 | -6 | -0.08 |
+   372→| 14 | -11 | -0.15 |
+   373→| 15 | -16 | -0.23 |
+   374→| 16 | -20 | -0.31 |
+   375→| 17 | -26 | -0.43 |
+   376→| 18 | -25 | -0.44 |
+   377→| 19 | -24 | -0.45 |
+   378→| 20 | -23 | -0.45 |
+   379→| 21 | -18 | -0.36 |
+   380→| 22 | -12 | -0.26 |
+   381→| 23 | -4 | -0.10 |
+   382→| 24 | +3 | +0.07 |
+   383→| 25 | +6 | +0.15 |
+   384→| 26 | +8 | +0.22 |
+   385→| 27 | +11 | +0.29 |
+   386→| 28 | +14 | +0.38 |
+   387→| 29 | +14 | +0.40 |
+   388→| 30 | +14 | +0.40 |
+   389→| 31 | +13 | +0.39 |
+   390→| 32 | +13 | +0.41 |
+   391→| 33 | +12 | +0.40 |
+   392→| 34 | +12 | +0.40 |
+   393→| 35 | +11 | +0.38 |
+   394→| 36 | +10 | +0.37 |
+   395→| 37 | +10 | +0.36 |
+   396→| 38 | +10 | +0.37 |
+   397→| 39 | +10 | +0.38 |
+   398→| 40 | +10 | +0.37 |
+   399→| 41 | +9 | +0.36 |
+   400→| 42 | +9 | +0.37 |
+   401→| 43 | +9 | +0.38 |
+   402→| 44 | +8 | +0.37 |
+   403→| 45 | +8 | +0.35 |
+   404→| 46 | +8 | +0.36 |
+   405→| 47 | +8 | +0.37 |
+   406→| 48 | +8 | +0.35 |
+   407→| 49 | +7 | +0.33 |
+   408→| 50 | +7 | +0.34 |
+   409→| 51 | +7 | +0.35 |
+   410→| 52 | +6 | +0.33 |
+   411→| 53 | +6 | +0.31 |
+   412→| 54 | +6 | +0.32 |
+   413→| 56 | +6 | +0.30 |
+   414→| 58 | +5 | +0.28 |
+   415→| 60 | +4 | +0.26 |
+   416→| 62 | +4 | +0.24 |
+   417→| 64 | +4 | +0.22 |
+   418→| 66 | +3 | +0.19 |
+   419→| 68 | +2 | +0.17 |
+   420→| 70 | +2 | +0.14 |
+   421→| 72 | +2 | +0.14 |
+   422→| 76 | +1 | +0.07 |
+   423→| 80 | 0 | 0 |
+   424→| 84 | 0 | 0 |
+   425→| 88 | 0 | 0 |
+   426→| 92 | 0 | 0 |
+   427→| 96 | 0 | 0 |
+   428→
+   429→*Not all apps express tracking values as 1/1000 em. Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   430→
+   431→##### SF Pro Rounded
+   432→
+   433→| Size (points) | Tracking (1/1000 em) | Tracking (points) |
+   434→| --- | --- | --- |
+   435→| 6 | +87 | +0.51 |
+   436→| 7 | +80 | +0.54 |
+   437→| 8 | +72 | +0.57 |
+   438→| 9 | +65 | +0.57 |
+   439→| 10 | +58 | +0.57 |
+   440→| 11 | +52 | +0.56 |
+   441→| 12 | +46 | +0.54 |
+   442→| 13 | +40 | +0.51 |
+   443→| 14 | +35 | +0.48 |
+   444→| 15 | +30 | +0.44 |
+   445→| 16 | +26 | +0.41 |
+   446→| 17 | +22 | +0.37 |
+   447→| 18 | +21 | +0.37 |
+   448→| 19 | +20 | +0.37 |
+   449→| 20 | +18 | +0.36 |
+   450→| 21 | +17 | +0.35 |
+   451→| 22 | +16 | +0.34 |
+   452→| 23 | +16 | +0.35 |
+   453→| 24 | +15 | +0.35 |
+   454→| 25 | +14 | +0.35 |
+   455→| 26 | +14 | +0.36 |
+   456→| 27 | +14 | +0.36 |
+   457→| 28 | +13 | +0.36 |
+   458→| 29 | +13 | +0.37 |
+   459→| 30 | +12 | +0.37 |
+   460→| 31 | +12 | +0.36 |
+   461→| 32 | +12 | +0.38 |
+   462→| 33 | +12 | +0.39 |
+   463→| 34 | +12 | +0.38 |
+   464→| 35 | +11 | +0.38 |
+   465→| 36 | +11 | +0.39 |
+   466→| 37 | +10 | +0.38 |
+   467→| 38 | +10 | +0.39 |
+   468→| 39 | +10 | +0.38 |
+   469→| 40 | +10 | +0.39 |
+   470→| 41 | +10 | +0.38 |
+   471→| 42 | +10 | +0.39 |
+   472→| 43 | +9 | +0.38 |
+   473→| 44 | +8 | +0.37 |
+   474→| 45 | +8 | +0.37 |
+   475→| 46 | +8 | +0.36 |
+   476→| 47 | +8 | +0.37 |
+   477→| 48 | +8 | +0.35 |
+   478→| 49 | +8 | +0.36 |
+   479→| 50 | +7 | +0.34 |
+   480→| 51 | +6 | +0.32 |
+   481→| 52 | +6 | +0.33 |
+   482→| 53 | +6 | +0.31 |
+   483→| 54 | +6 | +0.32 |
+   484→| 56 | +6 | +0.30 |
+   485→| 58 | +4 | +0.25 |
+   486→| 60 | +4 | +0.23 |
+   487→| 62 | +4 | +0.21 |
+   488→| 64 | +3 | +0.19 |
+   489→| 66 | +2 | +0.16 |
+   490→| 68 | +2 | +0.13 |
+   491→| 70 | +2 | +0.14 |
+   492→| 72 | +2 | +0.11 |
+   493→| 76 | +1 | +0.07 |
+   494→| 80 | 0 | 0.00 |
+   495→| 84 | 0 | 0.00 |
+   496→| 88 | 0 | 0.00 |
+   497→| 92 | 0 | 0.00 |
+   498→| 96 | 0 | 0.00 |
+   499→
+   500→*Not all apps express tracking values as 1/1000 em. Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   501→
+   502→##### New York
+   503→
+   504→| Size (points) | Tracking (1/1000 em) | Tracking (points) |
+   505→| --- | --- | --- |
+   506→| 6 | +40 | +0.23 |
+   507→| 7 | +32 | +0.22 |
+   508→| 8 | +25 | +0.20 |
+   509→| 9 | +20 | +0.18 |
+   510→| 10 | +16 | +0.15 |
+   511→| 11 | +11 | +.12 |
+   512→| 12 | +6 | +0.07 |
+   513→| 13 | +4 | +0.05 |
+   514→| 14 | +2 | +0.03 |
+   515→| 15 | +0 | +0.00 |
+   516→| 16 | -2 | -0.03 |
+   517→| 17 | -4 | -0.07 |
+   518→| 18 | -6 | -0.11 |
+   519→| 19 | -8 | -0.15 |
+   520→| 20 | -10 | -0.20 |
+   521→| 21 | -10 | -0.21 |
+   522→| 22 | -10 | -0.23 |
+   523→| 23 | -11 | -0.25 |
+   524→| 24 | -11 | -0.26 |
+   525→| 25 | -11 | -0.27 |
+   526→| 26 | -12 | -0.29 |
+   527→| 27 | -12 | -0.32 |
+   528→| 28 | -12 | -0.33 |
+   529→| 29 | -12 | -0.34 |
+   530→| 30 | -12 | -0.37 |
+   531→| 31 | -13 | -0.39 |
+   532→| 32 | -13 | -0.41 |
+   533→| 33 | -13 | -0.42 |
+   534→| 34 | -14 | -0.45 |
+   535→| 35 | -14 | -0.48 |
+   536→| 36 | -14 | -0.49 |
+   537→| 38 | -14 | -0.52 |
+   538→| 40 | -14 | -0.55 |
+   539→| 42 | -14 | -0.57 |
+   540→| 44 | -14 | -0.62 |
+   541→| 46 | -14 | -0.65 |
+   542→| 48 | -14 | -0.68 |
+   543→| 50 | -14 | -0.71 |
+   544→| 52 | -14 | -0.74 |
+   545→| 54 | -15 | -0.79 |
+   546→| 58 | -15 | -0.85 |
+   547→| 62 | -15 | -0.91 |
+   548→| 66 | -15 | -0.97 |
+   549→| 70 | -16 | -1.06 |
+   550→| 72 | -16 | -1.09 |
+   551→| 80 | -16 | -1.21 |
+   552→| 88 | -16 | -1.33 |
+   553→| 96 | -16 | -1.50 |
+   554→| 100 | -16 | -1.56 |
+   555→| 120 | -16 | -1.88 |
+   556→| 140 | -16 | -2.26 |
+   557→| 160 | -16 | -2.58 |
+   558→| 180 | -17 | -2.99 |
+   559→| 200 | -17 | -3.32 |
+   560→| 220 | -18 | -3.76 |
+   561→| 240 | -18 | -4.22 |
+   562→| 260 | -18 | -4.57 |
+   563→
+   564→*Not all apps express tracking values as 1/1000 em. Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   565→
+   566→#### macOS tracking values
+   567→
+   568→| Size (points) | Tracking (1/1000 em) | Tracking (points) |
+   569→| --- | --- | --- |
+   570→| 6 | +41 | +0.24 |
+   571→| 7 | +34 | +0.23 |
+   572→| 8 | +26 | +0.21 |
+   573→| 9 | +19 | +0.17 |
+   574→| 10 | +12 | +0.12 |
+   575→| 11 | +6 | +0.06 |
+   576→| 12 | 0 | 0.0 |
+   577→| 13 | -6 | -0.08 |
+   578→| 14 | -11 | -0.15 |
+   579→| 15 | -16 | -0.23 |
+   580→| 16 | -20 | -0.31 |
+   581→| 17 | -26 | -0.43 |
+   582→| 18 | -25 | -0.44 |
+   583→| 19 | -24 | -0.45 |
+   584→| 20 | -23 | -0.45 |
+   585→| 21 | -18 | -0.36 |
+   586→| 22 | -12 | -0.26 |
+   587→| 23 | -4 | -0.10 |
+   588→| 24 | +3 | +0.07 |
+   589→| 25 | +6 | +0.15 |
+   590→| 26 | +8 | +0.22 |
+   591→| 27 | +11 | +0.29 |
+   592→| 28 | +14 | +0.38 |
+   593→| 29 | +14 | +0.40 |
+   594→| 30 | +14 | +0.40 |
+   595→| 31 | +13 | +0.39 |
+   596→| 32 | +13 | +0.41 |
+   597→| 33 | +12 | +0.40 |
+   598→| 34 | +12 | +0.40 |
+   599→| 35 | +11 | +0.38 |
+   600→| 36 | +10 | +0.37 |
+   601→| 37 | +10 | +0.36 |
+   602→| 38 | +10 | +0.37 |
+   603→| 39 | +10 | +0.38 |
+   604→| 40 | +10 | +0.37 |
+   605→| 41 | +9 | +0.36 |
+   606→| 42 | +9 | +0.37 |
+   607→| 43 | +9 | +0.38 |
+   608→| 44 | +8 | +0.37 |
+   609→| 45 | +8 | +0.35 |
+   610→| 46 | +8 | +0.36 |
+   611→| 47 | +8 | +0.37 |
+   612→| 48 | +8 | +0.35 |
+   613→| 49 | +7 | +0.33 |
+   614→| 50 | +7 | +0.34 |
+   615→| 51 | +7 | +0.35 |
+   616→| 52 | +6 | +0.31 |
+   617→| 53 | +6 | +0.33 |
+   618→| 54 | +6 | +0.32 |
+   619→| 56 | +6 | +0.30 |
+   620→| 58 | +5 | +0.28 |
+   621→| 60 | +4 | +0.26 |
+   622→| 62 | +4 | +0.24 |
+   623→| 64 | +4 | +0.22 |
+   624→| 66 | +3 | +0.19 |
+   625→| 68 | +2 | +0.17 |
+   626→| 70 | +2 | +0.14 |
+   627→| 72 | +2 | +0.14 |
+   628→| 76 | +1 | +0.07 |
+   629→| 80 | 0 | 0 |
+   630→| 84 | 0 | 0 |
+   631→| 88 | 0 | 0 |
+   632→| 92 | 0 | 0 |
+   633→| 96 | 0 | 0 |
+   634→
+   635→*Not all apps express tracking values as 1/1000 em. Point size based on image resolution of 144 ppi for @2x and 216 ppi for @3x designs.*
+   636→
+   637→## Change log
+   638→
+   639→| Date | Changes |
+   640→| --- | --- |
+   641→| December 16, 2025 | Added emphasized weights to the Dynamic Type style specifications for each platform. |
+   642→| March 7, 2025 | Expanded guidance for Dynamic Type. |
+   643→| June 10, 2024 | Added guidance for using Apple’s Unity plug-ins to support Dynamic Type in a Unity-based game and enhanced guidance on billboarding in a visionOS app or game. |
+   644→| September 12, 2023 | Added artwork illustrating system font weights, and clarified tvOS specification table descriptions. |
+   645→| June 21, 2023 | Updated to include guidance for visionOS. |
+   646→
+   647→## Related guidelines
+   648→
+   649→- [SF Symbols](sf-symbols.md)
+   650→

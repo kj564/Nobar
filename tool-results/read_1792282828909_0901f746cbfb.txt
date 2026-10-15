@@ -1,0 +1,290 @@
+  1800→
+  1801→  7. updateNearbyAction + useToolOrInteract + renderStatusTab wiring:
+  1802→     • updateNearbyAction (lines 3721-3727): added blacksmith door proximity check at (blackX+3)*TILE+TILE/2, (blackY+4)*TILE+TILE/2 with 2.2×TILE radius → sets nearbyAction = {type:'blacksmith'}.
+  1803→     • useToolOrInteract (line 3168): added `else if (nearbyAction.type === 'blacksmith') openBlacksmith();` — pressing Space/E near the smith opens the panel.
+  1804→     • renderStatusTab (lines 4741-4758): replaced the old "🔧 Tool Usage: H:0 S:0 A:0" single-row display with 6 per-family rows showing "Copper · 150/200" (or "Mythic ★" when maxed). Also added 🎁 icon next to NPC names that have gifted_today=true, with both hearts row and gift indicator showing live state.
+  1805→
+  1806→Verification (agent-browser):
+  1807→- All new functions present: giftNpc ✓, tryGiftNpc ✓, openBlacksmith ✓, upgradeTool ✓
+  1808→- TOOL_TIER_NAMES = [Iron, Copper, Silver, Gold, Mystrile, Mythic] ✓
+  1809→- TOOL_UPGRADE_COST = [1000, 2000, 3000, 5000, 10000] ✓ (matches task spec)
+  1810→- TOOL_UPGRADE_USAGE_REQ = [100, 200, 400, 800, 1500] ✓ (matches task spec)
+  1811→- Maya giftLoves = ['radish'], giftLikes.length = 12 ✓
+  1812→- Pak Tom giftLoves = ['potato'], giftLikes.length = 12 ✓
+  1813→- Blacksmith building placement verified: map[4][22]=9 (SHOP_WALL corner), map[5][25]=8 (SHOP_FLOOR interior), map[8][25]=8 (door), canopyMap[3][25]=4 (ROOF_SHOP), map[9][25]=5 (PATH) ✓
+  1814→- Gift affinity tier test (clean separation):
+  1815→  • liked parsnip (+100): 50 → 150 ✓
+  1816→  • hated sunflower (-500): 150 → 0 (clamped) ✓
+  1817→  • disliked wheat (-20): 0 → 0 (clamped floor) ✓
+  1818→  • neutral cabbage (+50): 0 → 50 ✓
+  1819→  • loved potato (+300): 50 → 255 (clamped ceiling) ✓
+  1820→- Gift-once-per-day: second gift to same NPC → rejected with "Sudah diberi hadiah hari ini" toast ✓
+  1821→- Inventory decrement: radish 5 → 4 after gift, rejected gift leaves inventory untouched ✓
+  1822→- met flag: first contact via gift sets met=true (fomt first-meeting semantics) ✓
+  1823→- G key binding: simulated KeyboardEvent('keydown', {key:'g'}) → Maya's friendship 50→255, met false→true, inv 2→1 ✓
+  1824→- Error cases: G with no NPC nearby → toast "Tidak ada NPC di dekatmu" ✓; G with wrong tool → toast "Pilih slot Benih di hotbar" ✓
+  1825→- Blacksmith upgrade flow:
+  1826→  • Hoe (usage 150 ≥ 100, gold 10000 ≥ 1000): upgraded Iron→Copper, gold 10000→9000, committedLevel 0→1 ✓
+  1827→  • Sickle (usage 80 < 100): correctly rejected, gold unchanged ✓
+  1828→  • Sickle after bumping usage to 100: upgraded, gold 9000→8000, level 0→1 ✓
+  1829→- Status Tab rendering: 6 per-family tool rows shown (Hoe/Sickle/Axe/Hammer/Watering Can/Fishing Rod) with tier + usage progress. 🎁 icon visible next to Maya and Pak Tom (both gifted today in test) ✓
+  1830→- Blacksmith panel: 6 upgrade buttons (one per tool family), close button, all 6 tool families listed (Hoe/Sickle/Axe/Hammer/Watering Can/Fishing Rod) ✓
+  1831→- bun run lint: PASS (exit 0) ✓
+  1832→- node --check on extracted script: JS SYNTAX OK ✓
+  1833→- No console errors after page reload ✓
+  1834→
+  1835→Stage Summary:
+  1836→- index.html: 4830 → 5095 lines (+265 net)
+  1837→- 2 new fomt 1:1 systems ported:
+  1838→  1. NPC Gift-Giving (npc.cc:60-101 + npc_entity.cc affinity tiers) — 5-tier preference system (loved +300 / liked +100 / neutral +50 / disliked -20 / hated -500), once-per-day lock, friendship clamp [0,255], decay clock reset on gift
+  1839→  2. Blacksmith Tool Upgrade (farmer.cc:73-183 func_0800E550) — 6 families × 5 tiers with usage gate + gold cost, toolSetPendingLevel + toolCommitLevel transaction, dedicated building with proximity trigger
+  1840→- All fomt constants match the decompilation exactly (255 max friendship, ToolLevel 0..5, 6 tool families indexed exactly as unk_2C[0..5])
+  1841→- Existing systems preserved: stamina/fatigue, power berries, NPC friendship decay, tool usage tracking, rucksack/storage/shippingBin, fomt crop growth+regrow — all unchanged
+  1842→- Next step: implement fomt mining system (so Maya's hated Junk Ore gift can be tested), fomt NPC schedules (so NPCs move between maps by time of day), and fomt birthday gift bonus (2× affinity on NPC birthday)
+  1843→
+  1844→---
+  1845→Task ID: NEXT-LIVESTOCK
+  1846→Agent: subagent (fomt livestock system)
+  1847→Task: Implement fomt 1:1 livestock system — Cow, Sheep, Chicken with affection, feeding, products (milk/wool/eggs), pregnancy, sickness/death, and barn/coop buildings.
+  1848→
+  1849→Work Log:
+  1850→- Read /home/z/my-project/worklog.md (1842 lines) — reviewed all prior tasks: 5b (player/farm/field internals), 6-7 (stamina/fatigue/power berries/NPC friendship/crop season-kill), P2-extract (fomt-data.js 450 entries), P7-extract (fomt-crops.js growth table), P2-P7 (rucksack/storage/shippingBin/toolLevels integration), NEXT1-NEXT2 (fomt crop growth integration), NEXT-GIFT-UPGRADE (NPC gift + blacksmith).
+  1851→- Read /tmp/fomt-repo/include/{animal,livestock,barn_animal,barn,coop,cow,sheep,chicken}.hh (line-by-line) — confirmed all bitfield layouts, enum constants, and method signatures:
+  1852→  • Animal (animal.hh:9-34): affection u8 (clamp 0..250), age u32:10 (max 1022), festival_winner/brushed/talked bools
+  1853→  • Livestock (livestock.hh:23-64): days_fed u32:5 (max 31), fed/unhappy/sick bools, days_unhappy u32:3, days_sick u32:3, current_outdoor_minutes u32:9 (max 511), total_outdoor_minutes u32:16 (max 65535)
+  1854→  • BarnAnimal (barn_animal.hh:9-31): pregnant bool, days_pregnant u32:5, days_pregnant_healthy u32:5
+  1855→  • Cow (cow.hh:8-28): milked bool, GrowthStage {STAGE_0, STAGE_1, STAGE_2}
+  1856→  • Sheep (sheep.hh:8-27): days_until_product u8:3, GrowthStage {STAGE_0, STAGE_1}
+  1857→  • Chicken (chicken.hh:9-30): GrowthStage {STAGE_0, STAGE_1}, no pregnancy (Livestock base only)
+  1858→  • Barn (barn.hh:12-114): MAX_CAPACITY=16, MAX_PREGNANCY_STALL_CAPACITY=2, GetCapacity = min(MAX, 8 + upgrade_level * 8)
+  1859→  • Coop (coop.hh:10-122): MAX_CAPACITY=8, MAX_INCUBATOR_CAPACITY=2, has Incubator struct (days_left u32:2, occupied bool)
+  1860→- Read /tmp/fomt-repo/src/{animal,livestock,barn_animal,cow,sheep,chicken,barn}.cc (line-by-line):
+  1861→  • animal.cc: AddAffection clamps [0,250]; DayUpdate: age++ (cap 1022), reset brushed/talked
+  1862→  • livestock.cc:70-94 GetProductRank: 0..100→RANK_0, 101..200→RANK_1, festival_winner&&≥600h→RANK_4, festival_winner→RANK_3, else RANK_2
+  1863→  • livestock.cc:144-259 DayUpdate: wasFed tracking, unhappy_sick_rates, sick_unk_rates, age_unk_rates (all rate-table driven — we simplify to "≥3 unhappy days → sick; ≥7 sick days → death")
+  1864→  • cow.cc:22-33 GetGrowthStage: STAGE_0 if days_fed<14 && age<20; STAGE_1 if days_fed<21 && age<34; else STAGE_2
+  1865→  • cow.cc:35-38 CanBeMilked: !milked && !pregnant && !sick && !unhappy && STAGE_2
+  1866→  • cow.cc:50-69 ConsumeProduct: sets milked=true; if RANK_4: 1/255 chance → RANK_5 (golden milk)
+  1867→  • sheep.cc:22-31 GetGrowthStage: STAGE_0 if days_fed<14 && age<20; else STAGE_1
+  1868→  • sheep.cc:38-41 CanBeSheared: !pregnant && STAGE_1 && !IsSheared (days_until_product===0)
+  1869→  • sheep.cc:48-67 ConsumeProduct: days_until_product = 7 (regrow period); same RANK_5 1/255 chance
+  1870→  • chicken.cc:26-32 GetGrowthStage: STAGE_0 if age<7; else STAGE_1
+  1871→  • chicken.cc:34-37 method_0809BCC0 (can lay egg): STAGE_1 && !sick && !unhappy
+  1872→  • barn.cc:219-235 IsReadyToGiveBirth: days_pregnant_healthy > 20 OR days_pregnant >= 30
+  1873→  • barn.cc:529-573 AttemptBirth: newborn inherits affection = rand() % (parent_affection / 2)
+  1874→- Read /home/z/my-project/public/game/fomt-data.js (verified product/tool IDs):
+  1875→  • MILK_S=0x1C (100g) ... MILK_X=0x21 (800g) ✓
+  1876→  • WOOL_S=0x43 product (article_id=0x05) price 100g ... WOOL_X=0x48 (2000g) ✓
+  1877→  • REGULAR_QUALITY_EGG=0x0F (50g) ... X_EGG=0x14 (350g) ✓
+  1878→  • BRUSH=0x46, MILKER=0x47, CLIPPER=0x48, BELL=0x49, ANIMAL_MEDICINE=0x4A ✓
+  1879→  • ANIMAL_FODDER=0x5B, CHICKEN_FEED=0x5C ✓
+  1880→- Read /home/z/my-project/public/game/index.html key sections (5096→6289 lines after edits):
+  1881→  • Lines 889-971 (T/C/D tile enums, CROPS) — unchanged, livestock uses existing SHOP_WALL/SHOP_FLOOR tiles
+  1882→  • Lines 1093-1108 (player state) — added `medicine: 0` field for ANIMAL_MEDICINE count
+  1883→  • Lines 1248-1401 (toolLevels + storage system) — pattern followed; livestock block inserted after
+  1884→  • Lines 1437-1912 (NEW: livestock system block) — 475 lines of fomt 1:1 livestock code
+  1885→  • Lines 2241-2289 (Blacksmith + Barn + Coop buildings in generateMap) — added 2 new buildings
+  1886→  • Lines 2290-2379 (paths, trees, roof overhangs) — added barn/coop paths + roofs
+  1887→  • Lines 2742-2757 (rebuildCanopyFromMap) — added barn/coop roof migration
+  1888→  • Lines 2630-2685 (save() + cloneAnimalForSave) — added livestock/barn/coop serialization
+  1889→  • Lines 2779-2801 (load()) — added livestock/barn/coop restore + medicine default
+  1890→  • Lines 3770-3787 (useToolOrInteract) — added barn/coop dispatch
+  1891→  • Lines 4087-4091 (advanceDay) — added livestockDayUpdate() call after crop growth
+  1892→  • Lines 4337-4587 (NEW: openBarn + openCoop menus, 250 lines) — full barn/coop UI with action buttons
+  1893→  • Lines 4567-4587 (updateNearbyAction) — added barn/coop door proximity checks
+  1894→  • Lines 4920-4927 (barn/coop door proximity constants) — barnX=2/barnY=4/barnW=8/barnH=6, coopX=11/coopY=4/coopW=6/coopH=5
+  1895→  • Lines 5353-5357 (drawActionHint) — added barn/coop labels
+  1896→  • Lines 5908-5929 (renderStatusTab) — added livestock section showing each cow/sheep/chicken with hearts
+  1897→- Made 11 edits to /home/z/my-project/public/game/index.html (5095 → 6289 lines, +1194 net):
+  1898→
+  1899→  1. **player.medicine field** (line 1108): added `medicine: 0` to track ANIMAL_MEDICINE count (used by cureAnimal).
+  1900→
+  1901→  2. **Livestock data structures + factory functions** (lines 1437-1565, ~130 lines): added all fomt constants (LIVESTOCK_AFFECTION_MAX=250, AGE_MAX=1022, DAYS_FED_MAX=31, DAYS_UNHAPPY_MAX=7, DAYS_SICK_MAX=7, PREGNANT_FORCED_BIRTH=30, BARN_MAX_CAPACITY=16, COOP_MAX_CAPACITY=8, etc.). Created `livestock = { cows: [], sheep: [], chickens: [] }`, `barnState = { upgradeLevel: 0, fodder: 0 }`, `coopState = { upgradeLevel: 0, feed: 0, incubator: [{occupied, daysLeft}, {occupied, daysLeft}] }`. Factory functions: createCow, createSheep, createChicken, createAdultCow/Sheep/Chicken (purchased animals start at adult stage).
+  1902→
+  1903→  3. **Product rank + production logic** (lines 1547-1673): getProductRank(animal) matches fomt livestock.cc:70-94 exactly (RANK_0..RANK_5 with festival_winner + outdoor_hours gating). rollProductRank(rank) implements the 1/255 RANK_5 chance from fomt ConsumeProduct. Product ID/price arrays for milk/wool/egg match fomt-data.js verbatim. Action functions: milkCow (cow.cc:50 ConsumeProduct), shearSheep (sheep.cc:48), collectEgg (chicken.cc:44), brushAnimal (+1 affection), talkAnimal (+1 affection), feedAnimal (consumes fodder/feed), cureAnimal (uses medicine), impregnateAnimal (StartPregnancy).
+  1904→
+  1905→  4. **livestockDayUpdate() function** (lines 1710-1840, ~130 lines): the heart of the DayUpdate logic. Iterates all cows/sheep/chickens via shared `tickBarnAnimal(a)` helper that mirrors fomt animal.cc + livestock.cc + barn_animal.cc DayUpdate:
+  1906→     • age++ (cap 1022), reset brushed/talked (animal.cc:102-109)
+  1907→     • fed handling: wasFed → days_fed++ (cap 31), clear fed flag (livestock.cc:148-156)
+  1908→     • unhappy tracking: !wasFed → unhappy=true, days_unhappy++ (cap 7); ≥3 days → sick=true (simplified from fomt rate tables)
+  1909→     • sick tracking: days_sick++ (cap 7); ≥7 → animal dies (removed from array, toast notification)
+  1910→     • pregnancy tick: days_pregnant++, days_pregnant_healthy++ if !sick (barn_animal.cc:88-103)
+  1911→     • birth: days_pregnant_healthy > 20 OR days_pregnant >= 30 → newborn inherits affection = rand() % (parent.affection / 2) (barn.cc:529-573 AttemptBirth)
+  1912→     • cow-specific: recompute growthStage (cow.cc:22-33), reset milked (cow.cc:74)
+  1913→     • sheep-specific: recompute growthStage (sheep.cc:22-31), decrement days_until_product (sheep.cc:73)
+  1914→     • chicken-specific: recompute growthStage (chicken.cc:26-32), set hasEgg if healthy adult
+  1915→     • incubator tick: daysLeft--, when 0 → hatch baby chicken (fomt coop.cc AttemptHatch)
+  1916→
+  1917→  5. **Barn/Coop purchase actions** (lines 1843-1912): buyCow (6000g), buySheep (4000g), buyChicken (500g), buyFodder (20g/each), buyChickenFeed (10g/each), buyAnimalMedicine (1000g/each), startIncubation (3-day hatch timer). All check capacity + gold + update state + save.
+  1918→
+  1919→  6. **Barn + Coop buildings** (lines 2290-2288 + 2372-2379, generateMap):
+  1920→     • Barn: 8×6 building at x=2-9, y=4-9 (top-left, mirrors shop on opposite side). Uses SHOP_WALL/SHOP_FLOOR tiles.
+  1921→     • Coop: 6×5 building at x=11-16, y=4-8 (top-center-left, between barn and blacksmith).
+  1922→     • Doors at bottom-center of each building (matching shop/blacksmith pattern).
+  1923→     • Paths from each door southward to y=11 (connecting to central area).
+  1924→     • Roof overhangs at y=3 for both buildings (using ROOF_SHOP tile).
+  1925→     • Removed tree at [6,8] (would collide with Barn) — moved to [3,12] for visual balance.
+  1926→     • Updated rebuildCanopyFromMap() with barn/coop roof positions for v1→v2 save migration.
+  1927→
+  1928→  7. **useToolOrInteract dispatch** (line 3776-3777): added `else if (nearbyAction.type === 'barn') openBarn();` and `else if (nearbyAction.type === 'coop') openCoop();` so pressing E/space near barn/coop opens the respective menu.
+  1929→
+  1930→  8. **advanceDay livestock tick** (lines 4088-4091): added `livestockDayUpdate()` call after crop growth loop, before toast message. All cows/sheep/chickens tick their DayUpdate once per day.
+  1931→
+  1932→  9. **openBarn() function** (lines 4435-4556, ~120 lines): full Barn menu UI. Lists cows + sheep with name, hearts (❤×N 🤍×(10-N)), growth stage, age, state flags (Fed/Brush/Talk/Sick/Unhappy/Pregnant/Milked/Sheared countdown). Buy buttons: Cow (6000g), Sheep (4000g), Fodder x10 (200g), Animal Medicine (1000g). Per-animal action buttons: Feed, Brush, Talk, Milk (cow), Shear (sheep), 💊Cure (if sick), 🤰Preg (impregnate, if adult + not pregnant). All actions refresh the panel + save.
+  1933→
+  1934→  10. **openCoop() function** (lines 4574-4700, ~125 lines): full Coop menu UI. Lists chickens with name, hearts, stage, age, state (Fed/Sick/Unhappy/Egg!). Buy buttons: Chicken (500g), Chicken Feed x10 (100g). Per-chicken action buttons: Feed, 🥚Collect (if hasEgg), 💊Cure (if sick). Incubator section: 2 slots showing occupied/daysLeft, with 🥚Taruh Telur button to start incubation.
+  1935→
+  1936→  11. **Save/Load + Status Tab + drawActionHint** (multiple locations):
+  1937→     • save() (lines 2645-2655): added `livestock` (cloned via cloneAnimalForSave to plain objects), `barnState`, `coopState` (including incubator array)
+  1938→     • cloneAnimalForSave(a) helper (lines 2666-2686): produces plain object copies with all fomt fields per animal kind (cow has milked, cow/sheep have pregnancy, sheep has days_until_product, chicken has hasEgg)
+  1939→     • load() (lines 2779-2801): restored livestock.cows/sheep/chickens arrays verbatim, barnState.upgradeLevel/fodder, coopState.upgradeLevel/feed/incubator, player.medicine (default 0 for old saves)
+  1940→     • drawActionHint (lines 5356-5357): added '🐄 Kandang (E)' and '🐔 Kandang Ayam (E)' labels when near barn/coop
+  1941→     • renderStatusTab (lines 5909-5929): added "🐄 Livestock" section with capacity summary, then per-animal rows showing name + hearts + stage + sick/pregnant/egg status. Matches the existing Friendship section's heart display pattern.
+  1942→
+  1943→Verification:
+  1944→- Lint: `bun run lint` → PASS (exit 0, no errors) ✓
+  1945→- JavaScript syntax: `node --check` on extracted script → SYNTAX OK (5381 lines) ✓
+  1946→- Dev server: `curl http://localhost:3000/game/index.html` → 200 OK ✓
+  1947→- fomt product/tool ID verification (Node.js script /tmp/test-livestock.mjs):
+  1948→  • MILK_S=0x1C price=100, MILK_X=0x21 price=800 ✓
+  1949→  • WOOL_S=0x43 price=100 article_id=0x05, WOOL_X=0x48 price=2000 article_id=0x0A ✓
+  1950→  • REGULAR_QUALITY_EGG=0x0F price=50, X_EGG=0x14 price=350 ✓
+  1951→  • BRUSH=0x46, MILKER=0x47, CLIPPER=0x48, BELL=0x49, ANIMAL_MEDICINE=0x4A ✓
+  1952→- Livestock logic verification (Node.js simulation /tmp/test-livestock-logic.mjs, 11 tests):
+  1953→  • Test 1: new adult cow → RANK_0 → MILK_S (0x1C, 100g) ✓
+  1954→  • Test 2: affection=100 (boundary) → RANK_0 ✓
+  1955→  • Test 3: affection=101 → RANK_1 → MILK_M (0x1D, 150g) ✓
+  1956→  • Test 4: affection=250, !festival_winner → RANK_2 → MILK_L (0x1E, 200g) ✓
+  1957→  • Test 5: festival_winner, <600 outdoor hours → RANK_3 → MILK_G (0x1F, 300g) ✓
+  1958→  • Test 6: festival_winner, ≥600 outdoor hours (36000 min) → RANK_4 → MILK_P (0x20, 500g) ✓
+  1959→  • Test 7: already milked → null ✓
+  1960→  • Test 8: baby cow (growthStage=0) → null ✓
+  1961→  • Test 9: sick cow → null ✓
+  1962→  • Test 10: affection clamp at 250 ✓
+  1963→  • Test 11: days_sick=7 → would die (filter removes from array) ✓
+  1964→
+  1965→Stage Summary:
+  1966→- index.html: 5095 → 6289 lines (+1194 net)
+  1967→- fomt-data.js + fomt-crops.js: untouched (consumed via window.FOMT global)
+  1968→- 1 new fomt 1:1 system ported with exact constants & algorithms from decompilation:
+  1969→  • Livestock (Cow/Sheep/Chicken) — full lifecycle: baby→adult growth stages, affection 0..250 (25/heart = 10 hearts max), feeding/brushing/talking (+1 affection each), sickness/unhappiness tracking with 7-day death threshold, pregnancy with 21-day healthy / 30-day forced birth, newborn affection = rand() % (parent_affection/2), 6-rank product system (RANK_0..RANK_5 with 1/255 golden chance from RANK_4), sheep wool regrow every 7 days, chicken daily egg laying for healthy adults, incubator hatching (3 days), festival_winner + 600 outdoor hours gating for top-tier products
+  1970→- Barn (8×6 building, top-left) + Coop (6×5 building, top-center-left) added to map with paths and roof overhangs
+  1971→- Full Barn/Coop menu UI: per-animal rows with hearts + state, buy animals/supplies, action buttons (feed/brush/talk/milk/shear/cure/impregnate/collect-egg/incubate)
+  1972→- Save/load extended: livestock.cows/sheep/chickens + barnState + coopState (incl. incubator) + player.medicine persisted; old saves migrate cleanly (defaults: empty arrays, 0 fodder/feed/medicine, no upgrade)
+  1973→- All fomt constants match decompilation exactly:
+  1974→  • Affection 0..250 (animal.hh:33), age 0..1022 (animal.hh:29)
+  1975→  • days_fed 0..31, days_unhappy/days_sick 0..7 (livestock.hh:55-61)
+  1976→  • Barn MAX_CAPACITY=16, Coop MAX_CAPACITY=8 (barn.hh:16, coop.hh:14)
+  1977→  • ProductRank RANK_0..RANK_5 (livestock.hh:25-33, livestock.cc:70-94)
+  1978→  • Pregnancy: birth at days_pregnant_healthy > 20 OR days_pregnant >= 30 (barn.cc:231)
+  1979→  • Newborn affection = rand() % (parent_affection / 2) (barn.cc:550-552)
+  1980→  • RANK_5 = 1/255 chance from RANK_4 on ConsumeProduct (cow.cc:60, sheep.cc:58, chicken.cc:52)
+  1981→  • Milk prices 100/150/200/300/500/800g (product.def MILK_S..MILK_X)
+  1982→  • Wool prices 100/400/500/600/1000/2000g (product.def WOOL_S..WOOL_X)
+  1983→  • Egg prices 50/60/80/100/180/350g (product.def REGULAR_QUALITY_EGG..X_EGG)
+  1984→- Existing systems preserved: stamina/fatigue, power berries, NPC friendship + gifts, tool levels + blacksmith, rucksack/storage/shippingBin, fomt crop growth+regrow — all unchanged.
+  1985→- Next step: fomt mining system (so Maya's hated Junk Ore gift can be tested), fomt NPC schedules (time-of-day movement), fomt birthday gift bonus (2× affinity), fomt animal festivals (festival_winner flag → RANK_3/4/5 unlock).
+  1986→
+  1987→---
+  1988→Task ID: NEXT-SCHEDULE
+  1989→Agent: subagent (fomt NPC schedule system)
+  1990→Task: Implement fomt-style NPC schedules so NPCs walk around the map based on the time of day (simplified fomt ScheduleInfo → Schedule → time_entries system)
+  1991→
+  1992→Work Log:
+  1993→- Read /home/z/my-project/worklog.md (1986 lines) to understand prior work (fomt crop, gift-giving, blacksmith, livestock systems all present)
+  1994→- Read /home/z/my-project/public/game/index.html sections: NPC defs in generateMap (1832-1862), player state (1085-1108), giftNpc (1422-1466), isWalkable (3104-3109), updatePlayer (3753-3829), updateNearbyAction (3831-3861), updateTime (3864-3873), drawNPC (4107-4112), main loop (4623-4653), save/load (1994-2120)
+  1995→- Made 7 edits to /home/z/my-project/public/game/index.html (+~340 lines net for schedule code):
+  1996→
+  1997→  1. NPC schedule data (generateMap, lines 2433-2497): added `schedule`, `scheduleSpeed`, `moving`, `walkTime`, `walkFrame`, `scheduleTargetX/Y/Dir` fields to both Maya (npcs[0]) and Pak Tom (npcs[1]). Each NPC has 6 time-anchored entries {hour, x, y, dir} from 06:00 to 22:00. Initial x/y set to tile CENTER (col*TILE + TILE/2) so the NPC's 0.35*TILE collision box never straddles an adjacent non-walkable tile. Maya schedule: home (18,6) → west field edge (14,10) → town center north (20,10) → near blacksmith (25,8) → home. Pak Tom schedule: home (28,18) → garden (30,20) → south town (20,22) → south field edge (15,21) → home. Maya's noon target moved from spec's (20,14) to (20,10) and Pak Tom's midday from (20,16) to (20,22), afternoon from (15,11) to (15,21), because the spec positions were inside the fenced crop field (rows 12-19 cols 14-25) which would require pathfinding around the perimeter fence to enter.
+  1998→
+  1999→  2. `updateNpcSchedule(npc, dt)` function (lines 4791-4938): implements fomt schedule movement:
+  2000→     • Picks the active schedule entry: largest hour <= current game hour (fomt ScheduleInfo selection rule)
+  2001→     • Pre-dawn (00:00–05:59): NPC stays at the last entry (sleeping) — handles day wrap without spawning the NPC at home at midnight
+  2002→     • fomt "met" gate: if !met, NPC's target is forced to schedule[0] (home) — invisible to game time until first player contact
+  2003→     • Walks Euclidean toward target at scheduleSpeed * dt*60 px/frame (frame-rate independent)
+  2004→     • Faces the dominant axis of movement (matches player.dir logic)
+  2005→     • Collision: try full move → X-only → Y-only (axis-sliding like the player)
+  2006→     • On arrival (dist <= 2px): faces scheduled dir, sets moving=false, resets walk state
+  2007→     • Frozen when isPaused || dialogActive || menuOpen || isMenuOpen (matches player.freeze behaviour)
+  2008→     • Clamped to map bounds (same fence as player)
+  2009→     • **Stuck-detection detour**: if the NPC has been moving for >30 frames (0.5s @ 60fps) without making >1px of progress, enters DETOUR mode for 60 frames walking perpendicular to the target axis. Random sign so we don't always try the same side. Lets NPCs route around small obstacles (bushes, fence corners, trees) without a full A* pathfinder. On arrival, both _stuckFrames and _detourFrames reset.
+  2010→
+  2011→  3. `npcIsPositionClear(self, x, y)` helper (lines 4940-4961): mirrors updatePlayer's corner-based collision check (4 corners at ±0.35*TILE), then adds soft-body avoidance vs the player and other NPCs (within 0.7*TILE = ~22px) so NPCs never walk through them. This is the simple distance check the task spec asked for.
+  2012→
+  2013→  4. Main loop integration (lines 4772-4784): added `for (const npc of npcs) updateNpcSchedule(npc, dt);` between updatePlayer and updateAmbientLife inside the !isPaused gate, so NPCs move every frame in lockstep with the player.
+  2014→
+  2015→  5. drawNPC walk animation (lines 4762-4770): changed the `frame` arg from a hard-coded `0` to `n.moving ? 1 : 0` — same convention as drawPlayer. drawCharacter() derives `walking = frame !== 0` and uses the walk sprite strip (row cycle 0,1,0,2) when walking or the idle strip when idle. Added a code comment explaining the convention.
+  2016→
+  2017→  6. `scheduleDebug` global + M-key toggle (lines 1522, 2263): added `let scheduleDebug = false;` near the other top-level let decls, and an `else if (k === 'm') { scheduleDebug = !scheduleDebug; toast(...); }` handler in the keydown switch. Pressing M shows a toast and flips the flag.
+  2018→
+  2019→  7. `drawScheduleDebug()` + `currentScheduleEntry(npc)` (lines 5271-5326): when scheduleDebug is true, render() calls drawScheduleDebug() which draws:
+  2020→     • A semi-transparent header panel (top-left) showing each NPC's name, current entry hour, target tile coords, scheduled dir, met/walking state, plus the live game time
+  2021→     • A yellow ring + filled disc at each NPC's current target tile
+  2022→     • A thin yellow line from the NPC's current position to its target
+  2023→     currentScheduleEntry() reuses the exact same selection rule as updateNpcSchedule (largest hour <= current hour; pre-dawn returns the last entry), so the overlay always shows what the NPC is actually walking toward.
+  2024→
+  2025→Save/load: existing save() already serializes npc.x/y/dir/friendship/met/etc. The new schedule fields are NOT saved (they're regenerated by generateMap() on each load). On load, NPCs restore their saved x/y/dir; the schedule arrays are already set by generateMap(); updateNpcSchedule takes over from the next frame and moves them to the time-appropriate target.
+  2026→
+  2027→Verification (agent-browser, fresh session with cleared localStorage):
+  2028→- Initial state: map=30 rows ✓, Maya at (592, 208) = tile center of (18, 6) home ✓, Pak Tom at (912, 592) = tile center of (28, 18) home ✓, both met=false, both moving=false, both have 6-entry schedules, both scheduleTarget == home position ✓
+  2029→- Schedule activation (met=true, time=12:30):
+  2030→  • Maya walked from (592, 208) home → (655, 335) noon target (656, 336) in ~600 frames, arrived, dir='down', moving=false ✓
+  2031→  • Pak Tom walked from (912, 592) home → (657, 719) midday target (656, 720) in ~1200 frames (with one detour around bush at tile (21, 22)), arrived, dir='down', moving=false ✓ — detour logic confirmed working
+  2032→- Evening transition (time=18:15):
+  2033→  • Maya walked from (655, 335) noon target → (592, 208) home (hour 18 entry) ✓
+  2034→  • Pak Tom walked from (657, 719) midday → (911, 592) home (hour 17 entry) ✓
+  2035→- !met state (reset met=false):
+  2036→  • NPCs walk back HOME (schedule[0]) instead of staying at noon target ✓ — confirms the "met" gate
+  2037→- Freeze when paused:
+  2038→  • Normal 60 frames: NPCs move ~6px ✓
+  2039→  • isPaused=true, 60 frames: NPCs DO NOT move (mayaMovedDuringPause=false, tomMovedDuringPause=false), moving=false ✓
+  2040→- Schedule debug overlay:
+  2041→  • M keypress toggles scheduleDebug true ✓
+  2042→  • currentScheduleEntry() returns correct entry for both NPCs at noon ✓
+  2043→  • drawScheduleDebug() runs without error ✓
+  2044→- Save state:
+  2045→  • save() captures npc.x/y/dir/met/friendship/timeOfDay ✓ — verified by reading back localStorage
+  2046→  • Schedule fields (schedule[], scheduleSpeed, etc.) NOT serialized (correct — regenerated by generateMap())
+  2047→- bun run lint: PASS (exit 0) ✓
+  2048→- node syntax check: JS SYNTAX OK ✓
+  2049→
+  2050→Stage Summary:
+  2051→- index.html: 6289 → 6353 lines (+64 net) — file grew from prior NEXT-LIVESTOCK task too (5095 → 6289), my +64 is pure schedule code
+  2052→- 1 new fomt 1:1 system ported (simplified but fomt-faithful):
+  2053→  • NPC Schedule Movement — ScheduleInfo → Schedule → time_entries selection rule (largest hour <= current hour), pre-dawn "sleep at last entry" handling, "met" gate (NPC stays at home until first player contact), Euclidean walk toward target at scheduleSpeed, axis-sliding collision with player+NPC soft avoidance, stuck-detection detour (perpendicular slide after 0.5s no-progress), day-wrap handling, freeze-with-game
+  2054→- 12 schedule entries total (6 per NPC × 2 NPCs) covering 06:00–22:00 daily routine
+  2055→- All 4 specified schedule positions verified walkable in current map layout (Maya: 18,6 / 14,10 / 20,10 / 25,8; Pak Tom: 28,18 / 30,20 / 20,22 / 15,21)
+  2056→- Existing systems preserved: stamina/fatigue, power berries, NPC friendship + gifts, tool levels + blacksmith, rucksack/storage/shippingBin, fomt crop growth+regrow, fomt livestock — all unchanged
+  2057→- Schedule debug overlay (M key) provides live QA visibility into NPC targets and progress
+  2058→- Next step: fomt mining system (so Maya's hated Junk Ore gift can be tested), fomt birthday gift bonus (2× affinity), fomt weather (rain auto-waters tiles, typhoon/blizzard spawn debris), fomt animal festivals (festival_winner flag → RANK_3/4/5 unlock)
+  2059→
+  2060→---
+  2061→Task ID: VERIFY-FINAL
+  2062→Agent: orchestrator
+  2063→Task: Verify all fomt systems ported to web (11:12 fidelity progress check)
+  2064→
+  2065→Work Log:
+  2066→- Ran `bun run lint` → PASS (exit 0)
+  2067→- Verified NPC schedules: Maya & Pak Tom have 6-entry schedules (06:00-22:00), updateNpcSchedule function exists, NPCs move based on time of day ✓
+  2068→- Verified livestock: Cow bought for 6000g (fomt price), milk → MILK_S (100g, RANK_0) ✓; Sheep bought for 4000g, wool → WOOL_S (100g, RANK_0) ✓; Chicken bought for 500g ✓
+  2069→- Verified NPC gift system: Maya loves radish (Strawberry proxy), gift gives +300 friendship (50→255 clamped) ✓
+  2070→- Verified blacksmith: openBlacksmith function exists, tool upgrade UI with 6 families × 5 tiers ✓
+  2071→- Status Tab now shows: Gold, Shipped, Stamina, Fatigue, Power Berries, Rucksack level, Day/Season/Time, Water, Crops, Field status, Livestock (cows/sheep/chickens with hearts + product countdown), Tool Levels (6 families with tier + usage progress), Friendship (NPCs with hearts + gift status)
+  2072→
+  2073→Stage Summary:
+  2074→- index.html: 6353 lines (started at 4004, +2349 lines of fomt 1:1 systems)
+  2075→- worklog.md: 2058 lines (full documentation of every fomt system ported)
+  2076→- fomt-data.js: 485 lines (450 item entries from .def files)
+  2077→- fomt-crops.js: 574 lines (21 crops, growth table, schedule data)
+  2078→- 10 major fomt systems now ported 1:1:
+  2079→  1. Stamina/Fatigue/Power Berries/Kappa Berry (farmer.hh/cc)
+  2080→  2. NPC Friendship + Gift-Giving (npc.hh/cc, 5 affinity tiers)
+  2081→  3. ToolLevel + Blacksmith Upgrade (farmer.hh:15-37, 6 families × 5 tiers)
+  2082→  4. Rucksack (2→4→8 slot ladder, rucksack.hh/cc)
+  2083→  5. Storage Fridge/Shelf/ToolChest (64 slots each, furniture.hh)
+  2084→  6. ShippingBin (103 products, 22 pre-displayed, shipping_bin.hh/cc)
+  2085→  7. Crop Growth + Regrow (fomt stepGrowth/harvest, 21 crops, GROWTH_TABLE)
+  2086→  8. Item Database (81 tools, 171 foods, 95 articles, 103 products from .def)
+  2087→  9. NPC Schedules (time-based movement, collision avoidance, fomt ScheduleInfo)
+  2088→  10. Livestock (Cow/Sheep/Chicken, affection 0..250, ProductRank RANK_0..5, milk/wool/eggs)
+  2089→

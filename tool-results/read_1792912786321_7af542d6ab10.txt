@@ -1,0 +1,983 @@
+     1→"use client";
+     2→
+     3→import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+     4→import { Play, Pause, Volume2, VolumeX, Maximize, Settings, Subtitles, Loader2, Gauge, Wifi } from "lucide-react";
+     5→
+     6→// ─────────────────────────────────────────────────────────────────────
+     7→// NativePlayer — buttery smooth playback via Shaka Player (DASH adaptive)
+     8→// + native <video> MP4 fallback.
+     9→//
+    10→// Why Shaka?
+    11→//  - Industry-standard DASH player (used by Google/YouTube/Major streaming).
+    12→//  - Adaptive Bit Rate (ABR): auto-switches 1080→720→480 based on bandwidth
+    13→//    → no buffering on slow connections, no manual quality picker needed.
+    14→//  - 5-second chunked MPD → instant seek, no full-file re-fetch.
+    15→//  - Built-in bandwidth estimator + rebuffer recovery.
+    16→//
+    17→// Smoothness features:
+    18→//  - Preconnect to hakunaymatata CDN on mount (instant first byte)
+    19→//  - DASH preferred → adaptive bitrate kicks in immediately
+    20→//  - MP4 fallback (Progressive) when DASH unavailable or HEVC unsupported
+    21→//  - Larger initial buffer target (15s) before play → less stall risk
+    22→//  - Auto-retry on network blips (Shaka handles this natively)
+    23→//  - Visible ABR indicator (current bitrate) for transparency
+    24→// ─────────────────────────────────────────────────────────────────────
+    25→
+    26→type StreamSource = {
+    27→  quality: string;
+    28→  url: string;
+    29→  provider: string;
+    30→  type: string;
+    31→};
+    32→
+    33→type DashSource = {
+    34→  url: string;            // proxied MPD URL (/api/proxy?url=...&mbtoken=...)
+    35→  provider: string;
+    36→  maxBitrate: string;     // "1080p" / "720p" — display only
+    37→  codec: string;          // "hevc" / "h264"
+    38→};
+    39→
+    40→type Subtitle = {
+    41→  language: string;
+    42→  url: string;
+    43→};
+    44→
+    45→type NativePlayerProps = {
+    46→  tmdbId: number;
+    47→  title: string;
+    48→  kind?: "movie" | "tv";
+    49→  season?: number;
+    50→  episode?: number;
+    51→};
+    52→
+    53→export function NativePlayer({ tmdbId, title, kind = "movie", season, episode }: NativePlayerProps) {
+    54→  const [sources, setSources] = useState<StreamSource[]>([]);
+    55→  const [dashSource, setDashSource] = useState<DashSource | null>(null);
+    56→  const [activeSource, setActiveSource] = useState<StreamSource | null>(null);
+    57→  const [usingDash, setUsingDash] = useState(false);
+    58→  const [subtitles, setSubtitles] = useState<Subtitle[]>([]);
+    59→  const [activeSubtitle, setActiveSubtitle] = useState<string | null>(null);
+    60→  const [loading, setLoading] = useState(true);
+    61→  const [embedUrl, setEmbedUrl] = useState<string | null>(null);
+    62→  const [useEmbed, setUseEmbed] = useState(false);
+    63→  const [showSettings, setShowSettings] = useState("");
+    64→  const [playing, setPlaying] = useState(false);
+    65→  const [muted, setMuted] = useState(true);  // start muted for autoplay
+    66→  const [duration, setDuration] = useState(0);
+    67→  const [currentTime, setCurrentTime] = useState(0);
+    68→  const [buffering, setBuffering] = useState(false);
+    69→  const [volume, setVolume] = useState(1);
+    70→  const [currentBitrate, setCurrentBitrate] = useState<number>(0);  // for ABR indicator
+    71→  const [currentDashHeight, setCurrentDashHeight] = useState<number>(0); // current DASH resolution (e.g. 1080)
+    72→  const [dashQualities, setDashQualities] = useState<Array<{id: number, height: number, bandwidth: number}>>([]); // available DASH tracks
+    73→  const [abrEnabled, setAbrEnabled] = useState(true); // ABR auto-switch toggle
+    74→
+    75→  const videoRef = useRef<HTMLVideoElement>(null);
+    76→  const containerRef = useRef<HTMLDivElement>(null);
+    77→  const shakaRef = useRef<any>(null);  // shaka.Player instance
+    78→  const hlsRef = useRef<any>(null);    // hls.js instance
+    79→  const shakaLoadedRef = useRef(false);
+    80→
+    81→  const streamUrl = kind === "tv" && season && episode
+    82→    ? `/api/stream/${tmdbId}?kind=tv&season=${season}&episode=${episode}`
+    83→    : `/api/stream/${tmdbId}`;
+    84→
+    85→  // ── Preconnect to CDN domains on mount → instant first byte ──
+    86→  // Browser opens TCP+TLS to hakunaymatata.com before we even need it.
+    87→  useEffect(() => {
+    88→    const preconnects = [
+    89→      "https://bcdnxw.hakunaymatata.com",
+    90→      "https://sbcdnw.hakunaymatata.com",
+    91→      "https://image.tmdb.org",
+    92→    ];
+    93→    const links: HTMLLinkElement[] = [];
+    94→    for (const href of preconnects) {
+    95→      const link = document.createElement("link");
+    96→      link.rel = "preconnect";
+    97→      link.href = href;
+    98→      link.crossOrigin = "anonymous";
+    99→      document.head.appendChild(link);
+   100→      links.push(link);
+   101→    }
+   102→    return () => { links.forEach(l => l.remove()); };
+   103→  }, []);
+   104→
+   105→  // ── Dynamic import shaka-player (code-splits; only loaded when needed) ──
+   106→  // DASH is currently disabled — skip loading shaka entirely to save bundle.
+   107→  // When DASH is re-enabled, uncomment the body below.
+   108→  useEffect(() => {
+   109→    // DASH disabled — don't load shaka-player
+   110→    return;
+   111→    /* eslint-disable no-unreachable */
+   112→    let cancelled = false;
+   113→    (async () => {
+   114→      try {
+   115→        // Cast to any — shaka-player's clutz-generated types are broken
+   116→        // and cause "Property 'polyfill' does not exist" build errors.
+   117→        // The runtime API is correct; only the .d.ts is wrong.
+   118→        const shaka: any = await import("shaka-player");
+   119→        if (cancelled) return;
+   120→        // Polyfills must run before Player construction.
+   121→        shaka.polyfill.installAll();
+   122→        shakaLoadedRef.current = true;
+   123→      } catch (e) {
+   124→        console.warn("[NOBAR] shaka-player failed to load:", e);
+   125→      }
+   126→    })();
+   127→    return () => { cancelled = true; };
+   128→  }, []);
+   129→
+   130→  // ── Load Shaka player when dashSource + video element are ready ──
+   131→  const loadShaka = useCallback(async (mpdProxiedUrl: string): Promise<boolean> => {
+   132→    const video = videoRef.current;
+   133→    if (!video) return false;
+   134→
+   135→    // Wait for shaka to be loaded
+   136→    let attempts = 0;
+   137→    while (!shakaLoadedRef.current && attempts < 50) {
+   138→      await new Promise(r => setTimeout(r, 100));
+   139→      attempts++;
+   140→    }
+   141→    if (!shakaLoadedRef.current) {
+   142→      console.warn("[NOBAR] shaka-player not loaded — falling back to MP4");
+   143→      return false;
+   144→    }
+   145→
+   146→    // ── Extract raw CDN MPD URL + mbtoken from proxied URL ──
+   147→    const mpdParams = new URL(mpdProxiedUrl, window.location.origin).searchParams;
+   148→    const rawMpdUrl = mpdParams.get("url") || mpdProxiedUrl;
+   149→    const mbToken = mpdParams.get("mbtoken") || "";
+   150→
+   151→    // ── Codec compatibility check (BEFORE Shaka load) ──
+   152→    // The DASH manifest from mzfi/movieboxhd is HEVC (hev1.1.6.L150.90).
+   153→    // HEVC playback requires:
+   154→    //   - Safari (macOS/iOS): native ✓
+   155→    //   - Chrome/Edge with HEVC extension or hardware decoder on Windows ✓
+   156→    //   - Chrome on Linux/macOS, Firefox: ✗ (no native HEVC)
+   157→    // If we attempt Shaka load on an unsupported browser, Shaka throws
+   158→    // error 4032 (CODEC_NOT_SUPPORTED) after ~2s of trying — wasting UX time.
+   159→    // Pre-check via MediaSource.isTypeSupported to fail fast and fall back.
+   160→    const HEVC_MIME = 'video/mp4; codecs="hev1.1.6.L150.90"';
+   161→    const hevcSupported =
+   162→      typeof MediaSource !== "undefined" &&
+   163→      MediaSource.isTypeSupported(HEVC_MIME);
+   164→    if (!hevcSupported) {
+   165→      console.warn("[NOBAR] HEVC not supported by this browser — falling back to MP4");
+   166→      return false;
+   167→    }
+   168→
+   169→    const shaka: any = await import("shaka-player");
+   170→
+   171→    // Destroy existing shaka instance if any
+   172→    if (shakaRef.current) {
+   173→      try { await shakaRef.current.destroy(); } catch {}
+   174→      shakaRef.current = null;
+   175→    }
+   176→
+   177→    // ── Clear the MP4 src before Shaka takes over ──
+   178→    // The MP4 effect sets video.src = activeSource.url. Shaka's attach()
+   179→    // doesn't clear this — we must do it manually to prevent a conflict
+   180→    // between the MP4 progressive download and Shaka's MSE (MediaSource
+   181→    // Extensions) setup. Without this, the video can get stuck loading.
+   182→    video.pause();
+   183→    video.removeAttribute("src");
+   184→    video.load(); // reset to empty state
+   185→
+   186→    const player = new shaka.Player();
+   187→    shakaRef.current = player;
+   188→    // Use the modern attach() API (constructor-with-mediaElement is deprecated)
+   189→    await player.attach(video);
+   190→
+   191→    // ── Player config: tune for smoothness ──
+   192→    player.configure({
+   193→      // ABR: start with high bandwidth estimate so we START at 1080p
+   194→      // (was 1Mbps = starts at 480p, never upgrades fast enough through proxy)
+   195→      abr: {
+   196→        enabled: true,
+   197→        switchInterval: 4,                    // switch every 4s if needed (was 8s = too slow)
+   198→        bandwidthUpgradeTarget: 0.9,         // upgrade when 90% of next level
+   199→        bandwidthDowngradeTarget: 0.95,      // downgrade quickly when bandwidth tight
+   200→        defaultBandwidthEstimate: 5_000_000, // start assumption: 5 Mbps (enough for 1080p)
+   201→        advanced: {
+   202→          minBytes: 32_768,
+   203→          fastHalfLife: 2,
+   204→          slowHalfLife: 5,
+   205→        },
+   206→      },
+   207→      streaming: {
+   208→        // Larger buffers = smoother playback on network blips
+   209→        bufferingGoal: 30,           // try to buffer 30s ahead
+   210→        rebufferingGoal: 4,           // need 4s buffered to resume from rebuffer
+   211→        bufferBehind: 30,            // drop buffer > 30s behind playhead
+   212→        // Retry on network errors (auto-recovery)
+   213→        retryParameters: {
+   214→          maxAttempts: 5,
+   215→          baseDelay: 1000,
+   216→          backoffFactor: 1.5,
+   217→          fuzzFactor: 0.5,
+   218→          timeout: 30000,
+   219→        },
+   220→      },
+   221→      manifest: {
+   222→        // Retry on manifest load failures
+   223→        retryParameters: {
+   224→          maxAttempts: 4,
+   225→          baseDelay: 1000,
+   226→          backoffFactor: 1.5,
+   227→          fuzzFactor: 0.5,
+   228→          timeout: 30000,
+   229→        },
+   230→      },
+   231→    });
+   232→
+   233→    // ── Request filter: rewrite ALL hakunaymatata URLs through /api/proxy ──
+   234→    // This handles both the manifest fetch AND every chunk fetch.
+   235→    // Without this, relative chunk URLs in the MPD resolve against our proxy
+   236→    // path (/api/proxy) instead of the CDN — breaking chunk loading.
+   237→    player.getNetworkingEngine().registerRequestFilter(
+   238→      (type: any, request: any) => {
+   239→        if (typeof request.uris === "undefined") return;
+   240→        for (let i = 0; i < request.uris.length; i++) {
+   241→          const uri = request.uris[i];
+   242→          // Only rewrite URLs pointing at the CDN — leave /api/proxy URLs alone
+   243→          if (uri.includes("hakunaymatata.com")) {
+   244→            request.uris[i] =
+   245→              `/api/proxy?url=${encodeURIComponent(uri)}` +
+   246→              (mbToken ? `&mbtoken=${encodeURIComponent(mbToken)}` : "");
+   247→          }
+   248→        }
+   249→      }
+   250→    );
+   251→
+   252→    // ── ABR tracking: expose current bitrate + resolution to UI ──
+   253→    // Shaka fires 'abrchanged' when ABR switches quality.
+   254→    // Event payload: { newLevel: Variant } where Variant has:
+   255→    //   - bandwidth (bits/sec) — NOT 'bitrate' (was the bug!)
+   256→    //   - height (pixels, e.g. 1080, 720, 480)
+   257→    //   - id (track ID for manual selection)
+   258→    const updateCurrentTrack = () => {
+   259→      try {
+   260→        const tracks = player.getVariantTracks();
+   261→        const active = tracks.find((t: any) => t.active);
+   262→        if (active) {
+   263→          setCurrentBitrate(active.bandwidth || 0);
+   264→          setCurrentDashHeight(active.height || 0);
+   265→        }
+   266→        // Expose all available DASH qualities for manual selection
+   267→        const qualities = tracks
+   268→          .map((t: any) => ({ id: t.id, height: t.height, bandwidth: t.bandwidth }))
+   269→          .sort((a: any, b: any) => b.height - a.height);
+   270→        setDashQualities(qualities);
+   271→      } catch {}
+   272→    };
+   273→
+   274→    player.addEventListener("abrchanged", updateCurrentTrack);
+   275→    // Also poll on timeupdate — covers initial load + manual switches
+   276→    video.addEventListener("timeupdate", updateCurrentTrack);
+   277→    // Initial fetch after manifest loads
+   278→    setTimeout(updateCurrentTrack, 500);
+   279→
+   280→    try {
+   281→      await player.load(rawMpdUrl);
+   282→      console.log("[NOBAR] Shaka DASH loaded successfully");
+   283→      setUsingDash(true);
+   284→      return true;
+   285→    } catch (err: any) {
+   286→      console.warn("[NOBAR] Shaka load failed:", err?.code || err);
+   287→      // Cleanup failed shaka instance
+   288→      try { await player.destroy(); } catch {}
+   289→      shakaRef.current = null;
+   290→      return false;
+   291→    }
+   292→  }, []);
+   293→
+   294→  useEffect(() => {
+   295→    let cancelled = false;
+   296→    setLoading(true);
+   297→    setSources([]);
+   298→    setDashSource(null);
+   299→    setActiveSource(null);
+   300→    setEmbedUrl(null);
+   301→    setUsingDash(false);
+   302→
+   303→    fetch(streamUrl)
+   304→      .then((res) => res.json())
+   305→      .then((data) => {
+   306→        if (cancelled) return;
+   307→        setSources(data.sources || []);
+   308→        setDashSource(data.dashSource || null);
+   309→        // Lazy subtitle fetch: main /api/stream returns a single "Available"
+   310→        // placeholder URL. When user opens the subtitle menu, we fetch the
+   311→        // actual subtitle list from /api/stream/[id]/subtitles (separate
+   312→        // endpoint, avoids Vercel function timeout on the main stream call).
+   313→        const placeholderSubs = data.subtitles || [];
+   314→        if (placeholderSubs.length === 1 && placeholderSubs[0].language === "Available") {
+   315→          fetch(placeholderSubs[0].url)
+   316→            .then((r) => r.json())
+   317→            .then((subData) => {
+   318→              if (cancelled) return;
+   319→              const subs = (subData.subtitles || []).map((s: Subtitle) => ({
+   320→                language: s.language,
+   321→                url: s.url.startsWith("/api/") ? s.url : `/api/subtitle?url=${encodeURIComponent(s.url)}`,
+   322→              }));
+   323→              setSubtitles(subs);
+   324→            })
+   325→            .catch(() => {});
+   326→        } else {
+   327→          const subs = placeholderSubs.map((s: Subtitle) => ({
+   328→            language: s.language,
+   329→            url: s.url.startsWith("/api/") ? s.url : `/api/subtitle?url=${encodeURIComponent(s.url)}`,
+   330→          }));
+   331→          setSubtitles(subs);
+   332→        }
+   333→
+   334→        // ── Source selection strategy ──
+   335→        // DASH adaptive streaming is currently DISABLED — it has transition
+   336→        // bugs (DASH→MP4 fallback) and ABR tuning issues. Until fixed,
+   337→        // always use MP4 progressive. DASH source is still returned by the
+   338→        // API for future use, but we don't activate it here.
+   339→        //
+   340→        // To re-enable: uncomment the HEVC check + DASH branch below.
+   341→        /*
+   342→        const HEVC_MIME = 'video/mp4; codecs="hev1.1.6.L150.90"';
+   343→        const hevcSupported =
+   344→          typeof MediaSource !== "undefined" &&
+   345→          MediaSource.isTypeSupported(HEVC_MIME);
+   346→        if (hevcSupported && data.dashSource?.url) {
+   347→          // DASH will be loaded by the dedicated effect below (after videoRef mounts)
+   348→          // No need to set activeSource — Shaka owns the video element.
+   349→        } else if (data.sources?.length > 0) {
+   350→        */
+   351→        if (data.sources?.length > 0) {
+   352→          // Prefer HLS source (adaptive bitrate, best quality auto-switching)
+   353→          const hlsSource = data.sources.find((s: StreamSource) => s.type === "hls");
+   354→          if (hlsSource) {
+   355→            setActiveSource(hlsSource);
+   356→            console.log("[NOBAR] Using HLS source:", hlsSource.provider);
+   357→          } else {
+   358→            // Pick best MP4 quality (highest resolution number)
+   359→            const best = data.sources.reduce((b: StreamSource, s: StreamSource) =>
+   360→              parseInt(s.quality) > parseInt(b.quality) ? s : b
+   361→            );
+   362→            setActiveSource(best);
+   363→          }
+   364→        }
+   365→        if (!data.dashSource?.url && data.sources?.length === 0 && data.embedUrl) {
+   366→          setEmbedUrl(data.embedUrl);
+   367→          setUseEmbed(true);
+   368→        }
+   369→      })
+   370→      .catch(() => {
+   371→        if (cancelled) return;
+   372→        setEmbedUrl(kind === "tv" && season && episode
+   373→          ? `https://vidlink.pro/tv/${tmdbId}/${season}/${episode}`
+   374→          : `https://vidlink.pro/movie/${tmdbId}`
+   375→        );
+   376→        setUseEmbed(true);
+   377→      })
+   378→      .finally(() => { if (!cancelled) setLoading(false); });
+   379→
+   380→    return () => { cancelled = true; };
+   381→  }, [streamUrl]);
+   382→
+   383→  // ── Initialize Shaka when dashSource arrives + video element is mounted ──
+   384→  // DASH is currently DISABLED (see source selection strategy above).
+   385→  // This effect is a no-op until DASH is re-enabled.
+   386→  useEffect(() => {
+   387→    if (!dashSource?.url) return;
+   388→    // DASH disabled — skip Shaka load entirely
+   389→    // (kept for future re-enable; just uncomment the code below)
+   390→    return;
+   391→    /* eslint-disable no-unreachable */
+   392→    // eslint-disable-next-line @typescript-eslint/no-unused-vars
+   393→    const ds = dashSource; // captured for future re-enable
+   394→    const video = videoRef.current;
+   395→    if (!video) return;
+   396→
+   397→    let destroyed = false;
+   398→    // Show buffering spinner while Shaka loads — avoids black screen gap
+   399→    // between MP4 src being cleared and Shaka's MSE blob URL being set.
+   400→    setBuffering(true);
+   401→
+   402→    (async () => {
+   403→      const ok = await loadShaka(ds!.url);
+   404→      if (destroyed || !ok || !video) {
+   405→        // Shaka failed — MP4 effect will re-fire and restore playback
+   406→        setBuffering(false);
+   407→        return;
+   408→      }
+   409→      // Mute + autoplay (browser policy: muted autoplay always allowed)
+   410→      video.muted = true;
+   411→      setMuted(true);
+   412→      try {
+   413→        await video.play();
+   414→        setPlaying(true);
+   415→        setBuffering(false);
+   416→      } catch {
+   417→        // Autoplay blocked — user must click play
+   418→        setPlaying(false);
+   419→        setBuffering(false);
+   420→      }
+   421→    })();
+   422→
+   423→    return () => {
+   424→      destroyed = true;
+   425→      if (shakaRef.current) {
+   426→        try { shakaRef.current.destroy(); } catch {}
+   427→        shakaRef.current = null;
+   428→      }
+   429→    };
+   430→  }, [dashSource, loadShaka]);
+   431→
+   432→  // ── Video events (MP4 + HLS mode — Shaka handles its own) ──
+   433→  useEffect(() => {
+   434→    const v = videoRef.current;
+   435→    if (!v || usingDash) return;
+   436→    if (!activeSource) return;
+   437→
+   438→    // ── Attach video event listeners FIRST (works for both MP4 and HLS) ──
+   439→    // HLS.js / native HLS set video.src which fires the same events as MP4.
+   440→    // Without these, time display = 0:00, duration = 0, play/pause broken.
+   441→    v.muted = true;
+   442→    setMuted(true);
+   443→
+   444→    const notifyVideoTogether = () => {
+   445→      const ext = (window as any).videoTogetherExtension;
+   446→      if (ext && typeof ext.AddVideoListener === "function") {
+   447→        try { ext.AddVideoListener(v); } catch (e) { console.error("[NOBAR] VT failed:", e); }
+   448→      }
+   449→    };
+   450→    notifyVideoTogether();
+   451→    const vtRetry = setTimeout(notifyVideoTogether, 1000);
+   452→    const vtRetry2 = setTimeout(notifyVideoTogether, 3000);
+   453→
+   454→    const handlers = {
+   455→      timeupdate: () => setCurrentTime(v.currentTime),
+   456→      durationchange: () => setDuration(v.duration || 0),
+   457→      play: () => { setPlaying(true); setBuffering(false); },
+   458→      pause: () => setPlaying(false),
+   459→      waiting: () => setBuffering(true),
+   460→      playing: () => setBuffering(false),
+   461→      canplay: () => setBuffering(false),
+   462→      volumechange: () => { setMuted(v.muted); setVolume(v.volume); },
+   463→    };
+   464→    Object.entries(handlers).forEach(([e, fn]) => v.addEventListener(e, fn));
+   465→    v.setAttribute("webkit-playsinline", "true");
+   466→
+   467→    // ── HLS source: use hls.js for adaptive bitrate ──
+   468→    if (activeSource.type === "hls") {
+   469→      // Cleanup previous hls.js instance
+   470→      if (hlsRef.current) {
+   471→        try { hlsRef.current.destroy(); } catch {}
+   472→        hlsRef.current = null;
+   473→      }
+   474→
+   475→      // Native HLS support (Safari returns 'probably', Chrome returns 'maybe')
+   476→      // Only use native if browser FULLY supports it ('probably')
+   477→      // Chrome/Firefox return 'maybe' but can't actually play m3u8 → use hls.js
+   478→      if (v.canPlayType("application/vnd.apple.mpegurl") === "probably") {
+   479→        v.src = activeSource.url;
+   480→        v.load();
+   481→        console.log("[NOBAR] HLS native playback (Safari)");
+   482→        // Autoplay after metadata
+   483→        const t = setTimeout(async () => {
+   484→          try { await v.play(); setPlaying(true); } catch { setPlaying(false); }
+   485→        }, 500);
+   486→        return () => {
+   487→          clearTimeout(t);
+   488→          clearTimeout(vtRetry);
+   489→          clearTimeout(vtRetry2);
+   490→          Object.entries(handlers).forEach(([e, fn]) => v.removeEventListener(e, fn));
+   491→        };
+   492→      }
+   493→
+   494→      // Use hls.js for Chrome/Firefox
+   495→      import("hls.js").then((Hls) => {
+   496→        const HlsClass = Hls.default || Hls;
+   497→        if (HlsClass.isSupported()) {
+   498→          const hls = new HlsClass({
+   499→            maxBufferLength: 30,
+   500→            maxMaxBufferLength: 60,
+   501→            enableWorker: true,
+   502→            lowLatencyMode: false,
+   503→          });
+   504→          hls.loadSource(activeSource.url);
+   505→          hls.attachMedia(v);
+   506→          hls.on(HlsClass.Events.MANIFEST_PARSED, () => {
+   507→            console.log("[NOBAR] HLS manifest loaded — starting playback");
+   508→            v.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+   509→          });
+   510→          hls.on(HlsClass.Events.ERROR, (_event: any, data: any) => {
+   511→            if (data.fatal) {
+   512→              console.error("[NOBAR] HLS fatal error:", data.type, data.details);
+   513→              if (data.type === HlsClass.ErrorTypes.NETWORK_ERROR) {
+   514→                hls.startLoad();
+   515→              } else {
+   516→                hls.destroy();
+   517→              }
+   518→            }
+   519→          });
+   520→          hlsRef.current = hls;
+   521→        }
+   522→      }).catch((err) => {
+   523→        console.error("[NOBAR] hls.js failed to load:", err);
+   524→        v.src = activeSource.url;
+   525→        v.load();
+   526→      });
+   527→
+   528→      return () => {
+   529→        clearTimeout(vtRetry);
+   530→        clearTimeout(vtRetry2);
+   531→        Object.entries(handlers).forEach(([e, fn]) => v.removeEventListener(e, fn));
+   532→        if (hlsRef.current) {
+   533→          try { hlsRef.current.destroy(); } catch {}
+   534→          hlsRef.current = null;
+   535→        }
+   536→      };
+   537→    }
+   538→
+   539→    // ── MP4 source: set src directly ──
+   540→    if (v.src !== activeSource.url) {
+   541→      v.src = activeSource.url;
+   542→      v.load(); // force reload with new src
+   543→    }
+   544→
+   545→    // Try autoplay after metadata loads
+   546→    const tryAutoplay = async () => {
+   547→      try {
+   548→        await v.play();
+   549→        setPlaying(true);
+   550→      } catch {
+   551→        setPlaying(false);
+   552→      }
+   553→    };
+   554→    const autoplayTimer = setTimeout(tryAutoplay, 500);
+   555→
+   556→    return () => {
+   557→      clearTimeout(vtRetry);
+   558→      clearTimeout(vtRetry2);
+   559→      clearTimeout(autoplayTimer);
+   560→      Object.entries(handlers).forEach(([e, fn]) => v.removeEventListener(e, fn));
+   561→    };
+   562→  }, [activeSource, usingDash]);
+   563→
+   564→  // ── Video events for DASH mode (Shaka owns playback, we track state) ──
+   565→  useEffect(() => {
+   566→    const v = videoRef.current;
+   567→    if (!v || !usingDash) return;
+   568→
+   569→    const notifyVideoTogether = () => {
+   570→      const ext = (window as any).videoTogetherExtension;
+   571→      if (ext && typeof ext.AddVideoListener === "function") {
+   572→        try { ext.AddVideoListener(v); } catch (e) { console.error("[NOBAR] VT failed:", e); }
+   573→      }
+   574→    };
+   575→    notifyVideoTogether();
+   576→    const vtRetry = setTimeout(notifyVideoTogether, 1000);
+   577→
+   578→    const handlers = {
+   579→      timeupdate: () => setCurrentTime(v.currentTime),
+   580→      durationchange: () => setDuration(v.duration || 0),
+   581→      play: () => { setPlaying(true); setBuffering(false); },
+   582→      pause: () => setPlaying(false),
+   583→      waiting: () => setBuffering(true),
+   584→      playing: () => setBuffering(false),
+   585→      canplay: () => setBuffering(false),
+   586→      volumechange: () => { setMuted(v.muted); setVolume(v.volume); },
+   587→    };
+   588→    Object.entries(handlers).forEach(([e, fn]) => v.addEventListener(e, fn));
+   589→    v.setAttribute("webkit-playsinline", "true");
+   590→
+   591→    return () => {
+   592→      clearTimeout(vtRetry);
+   593→      Object.entries(handlers).forEach(([e, fn]) => v.removeEventListener(e, fn));
+   594→    };
+   595→  }, [usingDash]);
+   596→
+   597→  // Keyboard shortcuts
+   598→  useEffect(() => {
+   599→    const onKey = (e: KeyboardEvent) => {
+   600→      const v = videoRef.current;
+   601→      if (!v) return;
+   602→      switch (e.key) {
+   603→        case " ": case "k": e.preventDefault(); togglePlay(); break;
+   604→        case "ArrowLeft": e.preventDefault(); v.currentTime = Math.max(0, v.currentTime - 10); break;
+   605→        case "ArrowRight": e.preventDefault(); v.currentTime = Math.min(v.duration, v.currentTime + 10); break;
+   606→        case "ArrowUp": e.preventDefault(); v.volume = Math.min(1, v.volume + 0.1); break;
+   607→        case "ArrowDown": e.preventDefault(); v.volume = Math.max(0, v.volume - 0.1); break;
+   608→        case "m": v.muted = !v.muted; break;
+   609→        case "f": toggleFullscreen(); break;
+   610→      }
+   611→    };
+   612→    window.addEventListener("keydown", onKey);
+   613→    return () => window.removeEventListener("keydown", onKey);
+   614→  }, []);
+   615→
+   616→  const togglePlay = useCallback(() => {
+   617→    const v = videoRef.current; if (!v) return;
+   618→    if (v.paused) v.play(); else v.pause();
+   619→    (window as any).__watchPartySync?.(!v.paused, v.currentTime);
+   620→  }, []);
+   621→
+   622→  const toggleMute = () => {
+   623→    const v = videoRef.current;
+   624→    if (v) { v.muted = !v.muted; if (!v.muted && v.volume === 0) v.volume = 0.5; }
+   625→  };
+   626→  const toggleFullscreen = () => {
+   627→    const el = containerRef.current; if (!el) return;
+   628→    document.fullscreenElement ? document.exitFullscreen() : el.requestFullscreen();
+   629→  };
+   630→  const seek = (t: number) => {
+   631→    const v = videoRef.current;
+   632→    if (v) { v.currentTime = t; (window as any).__watchPartySync?.(!v.paused, t); }
+   633→  };
+   634→  const setVol = (vol: number) => {
+   635→    const v = videoRef.current;
+   636→    if (v) { v.volume = vol; v.muted = vol === 0; }
+   637→  };
+   638→
+   639→  const changeQuality = (s: StreamSource) => {
+   640→    // Switch from DASH → MP4 (or between MP4 qualities)
+   641→    // Tear down Shaka if active
+   642→    if (shakaRef.current) {
+   643→      shakaRef.current.destroy().then(() => {
+   644→        shakaRef.current = null;
+   645→        setUsingDash(false);
+   646→        const v = videoRef.current;
+   647→        const t = v?.currentTime || 0;
+   648→        const wasPlaying = !v?.paused;
+   649→        setActiveSource(s);
+   650→        setShowSettings("");
+   651→        setTimeout(() => { if (v) { v.currentTime = t; if (wasPlaying) v.play(); } }, 200);
+   652→      });
+   653→    } else {
+   654→      const v = videoRef.current;
+   655→      const t = v?.currentTime || 0;
+   656→      const wasPlaying = !v?.paused;
+   657→      setActiveSource(s);
+   658→      setShowSettings("");
+   659→      setTimeout(() => { if (v) { v.currentTime = t; if (wasPlaying) v.play(); } }, 200);
+   660→    }
+   661→  };
+   662→
+   663→  const switchToDash = () => {
+   664→    if (!dashSource) return;
+   665→    setActiveSource(null);
+   666→    setShowSettings("");
+   667→    // The effect [dashSource, loadShaka] won't re-fire because dashSource
+   668→    // didn't change. Manually trigger Shaka load.
+   669→    setAbrEnabled(true); // re-enable ABR when switching to Auto mode
+   670→    loadShaka(dashSource.url).then(ok => {
+   671→      if (ok) {
+   672→        const v = videoRef.current;
+   673→        if (v) {
+   674→          v.muted = true;
+   675→          v.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+   676→        }
+   677→      }
+   678→    });
+   679→  };
+   680→
+   681→  // ── Manual DASH quality selection ──
+   682→  // When user picks a specific resolution in DASH mode:
+   683→  // 1. Disable ABR (so Shaka doesn't override the manual choice)
+   684→  // 2. Select the specific variant track
+   685→  // 3. Clear buffer to force immediate switch
+   686→  const selectDashQuality = (trackId: number) => {
+   687→    const player = shakaRef.current;
+   688→    if (!player) return;
+   689→    try {
+   690→      player.configure("abr.enabled", false);
+   691→      setAbrEnabled(false);
+   692→      const tracks = player.getVariantTracks();
+   693→      const track = tracks.find((t: any) => t.id === trackId);
+   694→      if (track) {
+   695→        player.selectVariantTrack(track, true); // clearBuffer=true
+   696→        setCurrentDashHeight(track.height || 0);
+   697→        setCurrentBitrate(track.bandwidth || 0);
+   698→        console.log(`[NOBAR] Manual DASH quality: ${track.height}p (${track.bandwidth}bps)`);
+   699→      }
+   700→    } catch (err) {
+   701→      console.warn("[NOBAR] Failed to select DASH quality:", err);
+   702→    }
+   703→    setShowSettings("");
+   704→  };
+   705→
+   706→  // ── Re-enable ABR (switch back to Auto) ──
+   707→  const enableAutoDash = () => {
+   708→    const player = shakaRef.current;
+   709→    if (!player) return;
+   710→    try {
+   711→      player.configure("abr.enabled", true);
+   712→      setAbrEnabled(true);
+   713→      console.log("[NOBAR] ABR re-enabled — auto resolution switching");
+   714→    } catch {}
+   715→    setShowSettings("");
+   716→  };
+   717→
+   718→  const formatTime = (s: number) => {
+   719→    if (!s || !isFinite(s)) return "0:00";
+   720→    const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = Math.floor(s % 60);
+   721→    return h > 0 ? `${h}:${String(m).padStart(2,"0")}:${String(sec).padStart(2,"0")}` : `${m}:${String(sec).padStart(2,"0")}`;
+   722→  };
+   723→
+   724→  const formatBitrate = (bps: number) => {
+   725→    if (!bps) return "";
+   726→    if (bps >= 1_000_000) return `${(bps / 1_000_000).toFixed(1)} Mbps`;
+   727→    return `${Math.round(bps / 1000)} kbps`;
+   728→  };
+   729→
+   730→  const progress = duration ? (currentTime / duration) * 100 : 0;
+   731→
+   732→  // Loading
+   733→  if (loading) {
+   734→    return (
+   735→      <div className="relative bg-black aspect-video overflow-hidden rounded-lg flex items-center justify-center">
+   736→        <Loader2 className="w-10 h-10 text-brand-500 animate-spin" />
+   737→        <span className="absolute bottom-4 text-sm text-gray-400">Loading stream…</span>
+   738→      </div>
+   739→    );
+   740→  }
+   741→
+   742→  // Embed fallback (only when no direct stream available)
+   743→  if (useEmbed && embedUrl) {
+   744→    return (
+   745→      <div className="space-y-2">
+   746→        <div className="relative bg-black aspect-video overflow-hidden rounded-lg">
+   747→          <iframe
+   748→            title={`${title} — Player`}
+   749→            className="absolute inset-0 w-full h-full"
+   750→            src={embedUrl}
+   751→            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+   752→            allowFullScreen
+   753→            referrerPolicy="no-referrer"
+   754→          />
+   755→        </div>
+   756→        <p className="text-xs text-gray-500">Embed player — direct stream not available for this title.</p>
+   757→      </div>
+   758→    );
+   759→  }
+   760→
+   761→  // No stream at all
+   762→  if (!activeSource && !dashSource) {
+   763→    return (
+   764→      <div className="relative bg-black aspect-video overflow-hidden rounded-lg flex items-center justify-center">
+   765→        <p className="text-sm text-gray-400">Stream not available.</p>
+   766→      </div>
+   767→    );
+   768→  }
+   769→
+   770→  // Native player — NO ADS, DASH adaptive OR direct MP4
+   771→  return (
+   772→    <div className="space-y-2">
+   773→      <div ref={containerRef} className="relative bg-black aspect-video overflow-hidden rounded-lg group" tabIndex={0}>
+   774→        <video
+   775→          ref={videoRef}
+   776→          className="w-full h-full object-contain"
+   777→          onClick={togglePlay}
+   778→          playsInline
+   779→          autoPlay
+   780→          muted
+   781→          preload="auto"
+   782→        >
+   783→          {subtitles.map((sub, i) => (
+   784→            <track
+   785→              key={i}
+   786→              kind="subtitles"
+   787→              src={sub.url}
+   788→              srcLang={sub.language.toLowerCase().slice(0, 2)}
+   789→              label={sub.language}
+   790→              default={activeSubtitle === sub.url}
+   791→            />
+   792→          ))}
+   793→        </video>
+   794→
+   795→        {buffering && (
+   796→          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+   797→            <Loader2 className="w-12 h-12 text-white/80 animate-spin" />
+   798→          </div>
+   799→        )}
+   800→
+   801→        {!playing && !buffering && (
+   802→          <button onClick={togglePlay} className="absolute inset-0 flex items-center justify-center" aria-label="Play">
+   803→            <div className="w-16 h-16 rounded-full bg-brand-500/90 hover:bg-brand-500 flex items-center justify-center shadow-2xl transition-transform hover:scale-110">
+   804→              <Play className="w-8 h-8 fill-white text-white ml-1" />
+   805→            </div>
+   806→          </button>
+   807→        )}
+   808→
+   809→        {/* Controls */}
+   810→        <div className="absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/90 via-black/40 to-transparent px-4 pt-12 pb-2 opacity-0 group-hover:opacity-100 transition-opacity duration-200">
+   811→          {/* Seek bar */}
+   812→          <div
+   813→            className="relative w-full h-1.5 bg-white/20 rounded-full mb-3 cursor-pointer group/seek"
+   814→            onClick={(e) => {
+   815→              const rect = e.currentTarget.getBoundingClientRect();
+   816→              seek(((e.clientX - rect.left) / rect.width) * duration);
+   817→            }}
+   818→          >
+   819→            <div className="absolute top-0 left-0 h-full bg-brand-500 rounded-full" style={{ width: `${progress}%` }} />
+   820→            <div className="absolute top-1/2 -translate-y-1/2 w-3 h-3 bg-white rounded-full opacity-0 group-hover/seek:opacity-100 transition-opacity" style={{ left: `calc(${progress}% - 6px)` }} />
+   821→          </div>
+   822→
+   823→          <div className="flex items-center gap-3">
+   824→            <button onClick={togglePlay} className="text-white hover:text-brand-500 transition">
+   825→              {playing ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5 fill-white" />}
+   826→            </button>
+   827→            <div className="flex items-center gap-2 group/vol">
+   828→              <button onClick={toggleMute} className="text-white hover:text-brand-500 transition">
+   829→                {muted || volume === 0 ? <VolumeX className="w-5 h-5" /> : <Volume2 className="w-5 h-5" />}
+   830→              </button>
+   831→              <input type="range" min="0" max="1" step="0.05" value={muted ? 0 : volume} onChange={(e) => setVol(Number(e.target.value))} className="w-0 group-hover/vol:w-20 transition-all duration-200 accent-brand-500 cursor-pointer" />
+   832→            </div>
+   833→            <div className="text-xs text-white/80 font-mono">{formatTime(currentTime)} / {formatTime(duration)}</div>
+   834→
+   835→            {/* ABR indicator (DASH only) — shows current resolution + bitrate */}
+   836→            {usingDash && currentDashHeight > 0 && (
+   837→              <span className="hidden sm:inline-flex items-center gap-1 text-[10px] text-emerald-400/90 bg-emerald-500/10 border border-emerald-500/20 px-1.5 py-0.5 rounded font-mono">
+   838→                <Wifi className="w-3 h-3" />
+   839→                {currentDashHeight}p{abrEnabled ? " · auto" : " · locked"}
+   840→                {currentBitrate > 0 && ` · ${formatBitrate(currentBitrate)}`}
+   841→              </span>
+   842→            )}
+   843→
+   844→            <div className="flex-1" />
+   845→
+   846→            {/* Quality / source picker — always show when there are choices */}
+   847→            {(sources.length > 1 || dashSource) && (
+   848→              <div className="relative">
+   849→                <button onClick={() => setShowSettings(showSettings === "q" ? "" : "q")} className="text-white hover:text-brand-500 transition flex items-center gap-1">
+   850→                  <Settings className="w-5 h-5" />
+   851→                  <span className="text-xs">
+   852→                    {usingDash
+   853→                      ? (abrEnabled ? "Auto" : `${currentDashHeight}p`)
+   854→                      : activeSource?.quality}
+   855→                  </span>
+   856→                </button>
+   857→                {showSettings === "q" && (
+   858→                  <div className="absolute bottom-8 right-0 bg-ink-900/95 backdrop-blur border border-white/10 rounded-lg p-2 min-w-[160px] max-h-72 overflow-y-auto scroll-row">
+   859→                    {/* DASH Auto option — ABR enabled */}
+   860→                    {dashSource && (
+   861→                      <button
+   862→                        onClick={usingDash && abrEnabled ? enableAutoDash : switchToDash}
+   863→                        className={`w-full text-left px-3 py-1.5 rounded text-sm transition flex items-center gap-2 ${
+   864→                          usingDash && abrEnabled ? "bg-brand-500/20 text-brand-500" : "text-gray-300 hover:bg-white/5"
+   865→                        }`}
+   866→                      >
+   867→                        <Gauge className="w-3.5 h-3.5" />
+   868→                        Auto
+   869→                        <span className="ml-auto text-[10px] text-gray-500">DASH</span>
+   870→                      </button>
+   871→                    )}
+   872→                    {/* DASH manual quality options (only when DASH is active) */}
+   873→                    {usingDash && dashQualities.map((q) => (
+   874→                      <button
+   875→                        key={q.id}
+   876→                        onClick={() => selectDashQuality(q.id)}
+   877→                        className={`w-full text-left px-3 py-1.5 rounded text-sm transition flex items-center gap-2 ${
+   878→                          !abrEnabled && currentDashHeight === q.height
+   879→                            ? "bg-brand-500/20 text-brand-500"
+   880→                            : "text-gray-300 hover:bg-white/5"
+   881→                        }`}
+   882→                      >
+   883→                        <span className="w-3.5 h-3.5 flex items-center justify-center">
+   884→                          {!abrEnabled && currentDashHeight === q.height ? "●" : ""}
+   885→                        </span>
+   886→                        {q.height}p
+   887→                        <span className="ml-auto text-[10px] text-gray-500">{formatBitrate(q.bandwidth)}</span>
+   888→                      </button>
+   889→                    ))}
+   890→                    {/* Divider between DASH and MP4 options */}
+   891→                    {usingDash && sources.length > 0 && (
+   892→                      <div className="border-t border-white/10 my-1" />
+   893→                    )}
+   894→                    {/* MP4 qualities */}
+   895→                    {sources.map((s, i) => (
+   896→                      <button
+   897→                        key={i}
+   898→                        onClick={() => changeQuality(s)}
+   899→                        className={`w-full text-left px-3 py-1.5 rounded text-sm transition ${
+   900→                          !usingDash && activeSource?.url === s.url ? "bg-brand-500/20 text-brand-500" : "text-gray-300 hover:bg-white/5"
+   901→                        }`}
+   902→                      >
+   903→                        {s.quality} <span className="text-[10px] text-gray-500">MP4</span>
+   904→                      </button>
+   905→                    ))}
+   906→                  </div>
+   907→                )}
+   908→              </div>
+   909→            )}
+   910→            {/* Subtitles toggle */}
+   911→            {subtitles.length > 0 && (
+   912→              <div className="relative">
+   913→                <button
+   914→                  onClick={() => setShowSettings(showSettings === "s" ? "" : "s")}
+   915→                  className={`text-white hover:text-brand-500 transition flex items-center gap-1 ${activeSubtitle ? "text-brand-400" : ""}`}
+   916→                  aria-label="Subtitles"
+   917→                >
+   918→                  <Subtitles className="w-5 h-5" />
+   919→                </button>
+   920→                {showSettings === "s" && (
+   921→                  <div className="absolute bottom-8 right-0 bg-ink-900/95 backdrop-blur border border-white/10 rounded-lg p-2 min-w-[150px] max-h-60 overflow-y-auto scroll-row">
+   922→                    <button
+   923→                      onClick={() => {
+   924→                        setActiveSubtitle(null);
+   925→                        const v = videoRef.current;
+   926→                        if (v) {
+   927→                          for (let i = 0; i < v.textTracks.length; i++) v.textTracks[i].mode = "disabled";
+   928→                        }
+   929→                        setShowSettings("");
+   930→                      }}
+   931→                      className={`w-full text-left px-3 py-1.5 rounded text-sm transition ${!activeSubtitle ? "bg-brand-500/20 text-brand-500" : "text-gray-300 hover:bg-white/5"}`}
+   932→                    >
+   933→                      Off
+   934→                    </button>
+   935→                    {subtitles.map((sub, i) => (
+   936→                      <button
+   937→                        key={i}
+   938→                        onClick={() => {
+   939→                          setActiveSubtitle(sub.url);
+   940→                          const v = videoRef.current;
+   941→                          if (v) {
+   942→                            for (let j = 0; j < v.textTracks.length; j++) {
+   943→                              v.textTracks[j].mode = j === i ? "showing" : "disabled";
+   944→                            }
+   945→                          }
+   946→                          setShowSettings("");
+   947→                        }}
+   948→                        className={`w-full text-left px-3 py-1.5 rounded text-sm transition ${activeSubtitle === sub.url ? "bg-brand-500/20 text-brand-500" : "text-gray-300 hover:bg-white/5"}`}
+   949→                      >
+   950→                        {sub.language}
+   951→                      </button>
+   952→                    ))}
+   953→                  </div>
+   954→                )}
+   955→              </div>
+   956→            )}
+   957→            <button onClick={toggleFullscreen} className="text-white hover:text-brand-500 transition">
+   958→              <Maximize className="w-5 h-5" />
+   959→            </button>
+   960→          </div>
+   961→        </div>
+   962→      </div>
+   963→
+   964→      {/* Info bar */}
+   965→      <div className="flex items-center justify-between text-xs text-gray-500 flex-wrap gap-2">
+   966→        <span>
+   967→          ✓ Ad-free ·{" "}
+   968→          <span className="text-gray-300">{usingDash ? dashSource?.provider : activeSource?.provider}</span>
+   969→          {usingDash && dashSource
+   970→            ? ` · ${currentDashHeight > 0 ? currentDashHeight + 'p' : dashSource.maxBitrate}${abrEnabled ? ' (auto)' : ' (locked)'}`
+   971→            : ` · ${activeSource?.quality}`}
+   972→        </span>
+   973→        {usingDash && abrEnabled && (
+   974→          <span className="text-emerald-500/80">⚡ Adaptive — auto-adjusts quality to your connection</span>
+   975→        )}
+   976→        {usingDash && !abrEnabled && (
+   977→          <span className="text-amber-500/80">🔒 Quality locked — click Auto to re-enable adaptive</span>
+   978→        )}
+   979→      </div>
+   980→    </div>
+   981→  );
+   982→}
+   983→

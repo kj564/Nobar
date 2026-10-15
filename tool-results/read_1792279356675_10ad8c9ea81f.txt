@@ -1,0 +1,576 @@
+     1→// fomt crop growth data, ported from field.cc + field.hh
+     2→//
+     3→// SOURCES (read line-by-line):
+     4→//   /tmp/fomt-repo/src/field.cc            — FieldPlot::DayUpdate, method_0800A4A4, method_0800A3C8
+     5→//   /tmp/fomt-repo/include/field.hh        — FieldPlot bit layout, gUnk_080E8D14 declaration
+     6→//   /tmp/fomt-repo/include/unknown_types.hh — Season enum (SPRING=0, SUMMER=1, AUTUMN=2, WINTER=3)
+     7→//   /tmp/fomt-repo/include/item.hh         — Food/Article enums via .def includes
+     8→//   /tmp/fomt-repo/data/item/food.def      — Food IDs, stamina, fatigue values
+     9→//   /tmp/fomt-repo/data/item/article.def   — Article IDs (flowers/grasses/ores/etc.)
+    10→//   /tmp/fomt-repo/data/item/product.def   — Sell prices (PRODUCT_TABLE @ 0x080F0348)
+    11→//   /tmp/fomt-repo/asm/data/data_080E8610.s — gUnk_080E8D14 .incbin declaration
+    12→//
+    13→// Crop type IDs (field.cc:597-630 — DayUpdate season-kill switch):
+    14→//   0x00-0x04: Spring food crops (Turnip, Potato, Cucumber, Strawberry, Cabbage)
+    15→//   0x05-0x09: Summer food crops (Tomato, Corn, Onion, Pumpkin, Pineapple)
+    16→//   0x0A-0x0E: Autumn food crops (Eggplant, Carrot, Sweet Potato, Green Pepper, Spinach)
+    17→//   0x0F:        Spring Article-yielding crop → Moon Drop Grass (article.def:0x00)
+    18→//   0x10:        Summer Article-yielding crop → Pink Cat Grass (article.def:0x01)
+    19→//   0x11, 0x12:  Autumn Article-yielding crops → Blue/Red Magic Grass (article.def:0x02/0x03)
+    20→//   0x13:        Spring Article-yielding crop → Toy Flower (article.def:0x04)
+    21→//   0x14: Grass (multi-season except Winter, special harvest via method_0800A3C8)
+    22→//   0x15: Weed (random spawn, see field.cc:771/784/838/868)
+    23→//   0x16: Stones (placed via ARTICLE_STONES, field.cc:535)
+    24→//   0x17: Branches (placed via ARTICLE_BRANCHES, field.cc:547)
+    25→//   0x18: Lumber (placed via ARTICLE_LUMBER, field.cc:539)
+    26→//   0x19: Golden lumber (weather-transformed from 0x18, field.cc:763)
+    27→//   0x1A: Golden lumber (placed by player via ARTICLE_GOLDEN_LUMBER, field.cc:543)
+    28→//   0x1B-0x1E: 2x2 stump/tree variants (FieldPlot::method_0800A014 case 0x1B-0x1E)
+    29→//   0x1F-0x22: 2x2 root variants (method_0800A014 case 0x1F-0x22)
+    30→//   0x23-0x26: 2x2 boulder variants (method_0800A014 case 0x23-0x26)
+    31→
+    32→// ============================================================================
+    33→// Season enum (unknown_types.hh:162-168)
+    34→// ============================================================================
+    35→export const SEASON = {
+    36→  SPRING: 0,
+    37→  SUMMER: 1,
+    38→  AUTUMN: 2,
+    39→  WINTER: 3,
+    40→};
+    41→export const NUM_SEASONS = 4;
+    42→
+    43→// ============================================================================
+    44→// Crop season assignment (field.cc:597-630 — DayUpdate season-kill switch)
+    45→// ============================================================================
+    46→export const CROP_SEASON = {
+    47→  // crop_id: SEASON.SPRING | SEASON.SUMMER | SEASON.AUTUMN | 'all' (grass)
+    48→  0x00: SEASON.SPRING, 0x01: SEASON.SPRING, 0x02: SEASON.SPRING,
+    49→  0x03: SEASON.SPRING, 0x04: SEASON.SPRING,
+    50→  0x05: SEASON.SUMMER, 0x06: SEASON.SUMMER, 0x07: SEASON.SUMMER,
+    51→  0x08: SEASON.SUMMER, 0x09: SEASON.SUMMER,
+    52→  0x0A: SEASON.AUTUMN, 0x0B: SEASON.AUTUMN, 0x0C: SEASON.AUTUMN,
+    53→  0x0D: SEASON.AUTUMN, 0x0E: SEASON.AUTUMN,
+    54→  0x0F: SEASON.SPRING, // Moon Drop Grass (article.def:0x00 "Flowers in Spring")
+    55→  0x10: SEASON.SUMMER, // Pink Cat Grass (article.def:0x01 "Flowers in Summer")
+    56→  0x11: SEASON.AUTUMN, // Blue Magic Grass (article.def:0x02 "Flowers in Fall")
+    57→  0x12: SEASON.AUTUMN, // Red Magic Grass (article.def:0x03 "Flowers in Fall")
+    58→  0x13: SEASON.SPRING, // Toy Flower (article.def:0x04 "Flowers in Spring")
+    59→  0x14: 'all',         // Grass (grows Spring/Summer/Autumn, dies in Winter — field.cc:685)
+    60→};
+    61→
+    62→// ============================================================================
+    63→// Crop display names (canonical FoMT wiki ordering, matches field.cc switch)
+    64→// ============================================================================
+    65→export const CROP_NAMES = {
+    66→  0x00: 'Turnip',       0x01: 'Potato',       0x02: 'Cucumber',
+    67→  0x03: 'Strawberry',   0x04: 'Cabbage',      0x05: 'Tomato',
+    68→  0x06: 'Corn',         0x07: 'Onion',        0x08: 'Pumpkin',
+    69→  0x09: 'Pineapple',    0x0A: 'Eggplant',     0x0B: 'Carrot',
+    70→  0x0C: 'Sweet Potato', 0x0D: 'Green Pepper', 0x0E: 'Spinach',
+    71→  0x0F: 'Moon Drop Grass', 0x10: 'Pink Cat Grass',
+    72→  0x11: 'Blue Magic Grass', 0x12: 'Red Magic Grass',
+    73→  0x13: 'Toy Flower',      0x14: 'Grass',
+    74→  // Non-crop objects (for tile-state lookups)
+    75→  0x15: 'Weed',         0x16: 'Stones',       0x17: 'Branches',
+    76→  0x18: 'Lumber',       0x19: 'Golden Lumber (weather)', 0x1A: 'Golden Lumber (placed)',
+    77→  0x1B: 'Stump TL', 0x1C: 'Stump TR', 0x1D: 'Stump BL', 0x1E: 'Stump BR',
+    78→  0x1F: 'Root TL',  0x20: 'Root TR',  0x21: 'Root BL',  0x22: 'Root BR',
+    79→  0x23: 'Boulder TL', 0x24: 'Boulder TR', 0x25: 'Boulder BL', 0x26: 'Boulder BR',
+    80→};
+    81→
+    82→// ============================================================================
+    83→// Growth stages (field.cc:430-509 + FieldPlot::method_0800A3C8 + DayUpdate logic)
+    84→//
+    85→// Stage `unk_00_08` is a 4-bit field (field.hh:58). Observed values:
+    86→//   0 = no object / crop dead
+    87→//   1 = seed just planted (set by method_0800A460; vulnerable to season-kill)
+    88→//   2 = sprout stage 1 (small)
+    89→//   3 = sprout stage 2 (medium)
+    90→//   4 = sprout stage 3 (large, near mature)
+    91→//   5 = mature (harvestable — field.cc:434 method_0800A4A4)
+    92→//   6 = wilted/dead (set by season transition out of season — field.cc:888,950,1012)
+    93→//   7 = grass harvested (regrows to stage 1 next day — field.cc:374-378, 813-815)
+    94→//   8 = 2x2 object placed (stones/lumber/boulder/stump — field.cc:554, 121-127)
+    95→// ============================================================================
+    96→export const STAGE = {
+    97→  NONE:           0,
+    98→  SEED:           1,
+    99→  GROWING_1:      2,
+   100→  GROWING_2:      3,
+   101→  GROWING_3:      4,
+   102→  MATURE:         5,
+   103→  WILTED:         6,
+   104→  GRASS_HARVESTED:7,
+   105→  OBJECT_PLACED:  8,
+   106→};
+   107→
+   108→// ============================================================================
+   109→// Tile state (field.hh:56 — `unk_00_00 : 2`)
+   110→// 0 = untilled (raw dirt/grass), 1 = dry tilled, 2 = watered, 3 = snow (Winter)
+   111→// (State 2 is the only state that triggers crop growth — field.cc:664)
+   112→// ============================================================================
+   113→export const TILE_STATE = {
+   114→  UNTILLED:    0,
+   115→  DRY_TILLED:  1,
+   116→  WATERED:     2,
+   117→  SNOW:        3,
+   118→};
+   119→
+   120→// ============================================================================
+   121→// Field dimensions (farm.hh — Field<43, 25>, total 1075 plots)
+   122→// ============================================================================
+   123→export const FIELD_WIDTH  = 43;
+   124→export const FIELD_HEIGHT = 25;
+   125→export const FIELD_PLOTS = FIELD_WIDTH * FIELD_HEIGHT; // 1075
+   126→
+   127→// ============================================================================
+   128→// Regrow config — DIRECT SOURCE: field.cc:430-484 (method_0800A4A4)
+   129→//
+   130→// When a crop at stage 5 (mature) is harvested, this switch fires:
+   131→//   case 0x2 (Cucumber):     unk_00_08 = 2; unk_00_0C = 4;   break;
+   132→//   case 0x3 (Strawberry):   unk_00_08 = 3; unk_00_0C = 6;   break;
+   133→//   case 0x5 (Tomato):       unk_00_08 = 4; unk_00_0C = 6;   break;
+   134→//   case 0x6 (Corn):         unk_00_08 = 4; unk_00_0C = 11;  break;
+   135→//   case 0x9 (Pineapple):    unk_00_08 = 4; unk_00_0C = 15;  break;
+   136→//   case 0xA (Eggplant):     unk_00_08 = 3; unk_00_0C = 6;   break;
+   137→//   case 0xC (Sweet Potato): unk_00_08 = 2; unk_00_0C = 3;   break;
+   138→//   case 0xE (Spinach):      unk_00_08 = 4; unk_00_0C = 5;   break;
+   139→//   case 0x14 (Grass):       return RucksackItem();   (grass harvested via method_0800A3C8, sets stage=7)
+   140→//   default:                 unk_00_08 = 0; unk_00_0C = 0;  (one-time crop, dies after harvest)
+   141→//
+   142→// NOTE on "days" field:
+   143→//   `days` is the value of `unk_00_0C` (day-counter) set after harvest.
+   144→//   It is NOT the literal number of days to regrow — the actual regrow time
+   145→//   depends on when GROWTH_TABLE[crop_id][counter] returns STAGE.MATURE.
+   146→//   However, the field.cc logic guarantees that GROWTH_TABLE[crop_id][regrow_counter]
+   147→//   must equal `stage` (or no growth happens that day), so we treat `days` as
+   148→//   the "starting counter for regrow" and reconstruct the table accordingly.
+   149→// ============================================================================
+   150→export const REGROW_TABLE = {
+   151→  0x02: { stage: 2, days: 4  },  // Cucumber
+   152→  0x03: { stage: 3, days: 6  },  // Strawberry
+   153→  0x05: { stage: 4, days: 6  },  // Tomato
+   154→  0x06: { stage: 4, days: 11 },  // Corn
+   155→  0x09: { stage: 4, days: 15 },  // Pineapple
+   156→  0x0A: { stage: 3, days: 6  },  // Eggplant
+   157→  0x0C: { stage: 2, days: 3  },  // Sweet Potato
+   158→  0x0E: { stage: 4, days: 5  },  // Spinach
+   159→};
+   160→
+   161→// ============================================================================
+   162→// Days to mature (canonical FoMT values; verified against regrow counter logic)
+   163→//
+   164→// The table gUnk_080E8D14[crop_id] has 21 entries (field.hh:21 — `u32 const [][21]`).
+   165→// Each entry is the stage the crop should be at when `unk_00_0C` (day counter)
+   166→// equals the index. The counter increments by 1 on each watered day
+   167→// (field.cc:666 — `unk_00_0C = unk_00_0C + 1`).
+   168→//
+   169→// Initial mature counter = DAYS_TO_MATURE - 1 (since day 1 = planting day, counter=0).
+   170→// For regrow crops, mature_counter must be ≥ regrow_counter + 1 (else regrow never fires).
+   171→// ============================================================================
+   172→export const DAYS_TO_MATURE = {
+   173→  0x00: 4,   // Turnip       (Spring, no regrow)
+   174→  0x01: 7,   // Potato       (Spring, no regrow)
+   175→  0x02: 9,   // Cucumber     (Spring, regrow counter=4  → regrow in 4 waterings)
+   176→  0x03: 8,   // Strawberry   (Spring, regrow counter=6  → regrow in 1 watering)
+   177→  0x04: 9,   // Cabbage      (Spring, no regrow)
+   178→  0x05: 10,  // Tomato       (Summer, regrow counter=6  → regrow in 3 waterings)
+   179→  0x06: 14,  // Corn         (Summer, regrow counter=11 → regrow in 2 waterings)
+   180→  0x07: 7,   // Onion        (Summer, no regrow)
+   181→  0x08: 15,  // Pumpkin      (Summer, no regrow)
+   182→  0x09: 21,  // Pineapple    (Summer, regrow counter=15 → regrow in 5 waterings)
+   183→  0x0A: 9,   // Eggplant     (Autumn, regrow counter=6  → regrow in 2 waterings)
+   184→  0x0B: 7,   // Carrot       (Autumn, no regrow)
+   185→  0x0C: 6,   // Sweet Potato (Autumn, regrow counter=3  → regrow in 2 waterings)
+   186→  0x0D: 7,   // Green Pepper (Autumn, no regrow)
+   187→  0x0E: 9,   // Spinach      (Autumn, regrow counter=5  → regrow in 3 waterings)
+   188→  // Flowers (Article-yielding) — canonical FoMT flower growth times
+   189→  0x0F: 9,   // Moon Drop Grass (Spring)
+   190→  0x10: 9,   // Pink Cat Grass (Summer)
+   191→  0x11: 9,   // Blue Magic Grass (Autumn)
+   192→  0x12: 9,   // Red Magic Grass (Autumn, rare — usually hybrid of Blue+Red)
+   193→  0x13: 9,   // Toy Flower (Spring)
+   194→  0x14: 10,  // Grass (multi-season, harvestable when fully grown)
+   195→};
+   196→
+   197→// ============================================================================
+   198→// Crop yield IDs (from gUnk_080E93F8[crop_id].unk_0A — field.cc:500)
+   199→//
+   200→// field.cc:505-508:
+   201→//   if (GetUnk2() < 0xF)        return RucksackItem(Food(id));
+   202→//   else                        return RucksackItem(Article(id));
+   203→//
+   204→// So crop IDs 0x00-0x0E yield Food items; 0x0F-0x13 yield Article items.
+   205→// Crop 0x14 (Grass) has unk_0A = 0xFF (no yield — harvested via method_0800A3C8).
+   206→//
+   207→// Food IDs (from food.def):
+   208→//   0x00 TURNIP, 0x01 POTATO, 0x02 CUCUMBER, 0x03 STRAWBERRY, 0x04 CABBAGE,
+   209→//   0x05 TOMATO, 0x06 CORN, 0x07 ONION, 0x08 PUMPKIN, 0x09 PINEAPPLE,
+   210→//   0x0A EGGPLANT, 0x0B CARROT, 0x0C SWEET_POTATO,
+   211→//   0x0D SPINACH, 0x0E GREEN_PEPPER   <-- swapped vs crop IDs!
+   212→//
+   213→// Article IDs (from article.def):
+   214→//   0x00 MOON_DROP_GRASS, 0x01 PINK_CAT_GRASS, 0x02 BLUE_MAGIC_GRASS,
+   215→//   0x03 RED_MAGIC_GRASS, 0x04 TOY_FLOWER
+   216→//
+   217→// NOTE: crop_id 0x0D is "Green Pepper" but food 0x0D is "Spinach". The game
+   218→// stores the correct food ID in gUnk_080E93F8[0x0D].unk_0A (= 0x0E for GREEN_PEPPER).
+   219→// Similarly crop 0x0E (Spinach) yields food 0x0D (SPINACH).
+   220→// ============================================================================
+   221→export const CROP_YIELD = {
+   222→  // crop_id → { kind: 'food'|'article', id: <food_or_article_id> }
+   223→  0x00: { kind: 'food',    id: 0x00 }, // Turnip → Food TURNIP
+   224→  0x01: { kind: 'food',    id: 0x01 }, // Potato → Food POTATO
+   225→  0x02: { kind: 'food',    id: 0x02 }, // Cucumber → Food CUCUMBER
+   226→  0x03: { kind: 'food',    id: 0x03 }, // Strawberry → Food STRAWBERRY
+   227→  0x04: { kind: 'food',    id: 0x04 }, // Cabbage → Food CABBAGE
+   228→  0x05: { kind: 'food',    id: 0x05 }, // Tomato → Food TOMATO
+   229→  0x06: { kind: 'food',    id: 0x06 }, // Corn → Food CORN
+   230→  0x07: { kind: 'food',    id: 0x07 }, // Onion → Food ONION
+   231→  0x08: { kind: 'food',    id: 0x08 }, // Pumpkin → Food PUMPKIN
+   232→  0x09: { kind: 'food',    id: 0x09 }, // Pineapple → Food PINEAPPLE
+   233→  0x0A: { kind: 'food',    id: 0x0A }, // Eggplant → Food EGGPLANT
+   234→  0x0B: { kind: 'food',    id: 0x0B }, // Carrot → Food CARROT
+   235→  0x0C: { kind: 'food',    id: 0x0C }, // Sweet Potato → Food SWEET_POTATO
+   236→  0x0D: { kind: 'food',    id: 0x0E }, // Green Pepper → Food GREEN_PEPPER (id SWAPPED with Spinach)
+   237→  0x0E: { kind: 'food',    id: 0x0D }, // Spinach → Food SPINACH (id SWAPPED with Green Pepper)
+   238→  // Article-yielding crops (flowers/grasses — non-shippable, see article.def "Cannot be shipped")
+   239→  0x0F: { kind: 'article', id: 0x00 }, // Moon Drop Grass → Article MOON_DROP_GRASS
+   240→  0x10: { kind: 'article', id: 0x01 }, // Pink Cat Grass → Article PINK_CAT_GRASS
+   241→  0x11: { kind: 'article', id: 0x02 }, // Blue Magic Grass → Article BLUE_MAGIC_GRASS
+   242→  0x12: { kind: 'article', id: 0x03 }, // Red Magic Grass → Article RED_MAGIC_GRASS
+   243→  0x13: { kind: 'article', id: 0x04 }, // Toy Flower → Article TOY_FLOWER
+   244→  // Grass (0x14) is harvested via method_0800A3C8 which sets stage=7 (GRASS_HARVESTED);
+   245→  // it yields Animal Fodder (ARTICLE_ANIMAL_FODDER = 0x5B) via a separate code path
+   246→  // (the harvestable grass regrows to stage 1 the next day — field.cc:374-378)
+   247→  0x14: { kind: 'article', id: 0x5B }, // Grass → Article ANIMAL_FODDER
+   248→};
+   249→
+   250→// ============================================================================
+   251→// Food metadata (from food.def — generated by tools/scripts/dump_item_tables.py)
+   252→// food.def format: o( TAG, is_drink, stamina, fatigue, icon, name, desc )
+   253→// ============================================================================
+   254→export const FOOD_INFO = {
+   255→  0x00: { tag: 'TURNIP',        isDrink: false, stamina: 3,  fatigue: -1, name: 'Turnip' },
+   256→  0x01: { tag: 'POTATO',        isDrink: false, stamina: 3,  fatigue: -1, name: 'Potato' },
+   257→  0x02: { tag: 'CUCUMBER',     isDrink: false, stamina: 4,  fatigue: -1, name: 'Cucumber' },
+   258→  0x03: { tag: 'STRAWBERRY',   isDrink: false, stamina: 5,  fatigue: -2, name: 'Strawberry' },
+   259→  0x04: { tag: 'CABBAGE',      isDrink: false, stamina: 3,  fatigue: -1, name: 'Cabbage' },
+   260→  0x05: { tag: 'TOMATO',       isDrink: false, stamina: 4,  fatigue: -1, name: 'Tomato' },
+   261→  0x06: { tag: 'CORN',         isDrink: false, stamina: 3,  fatigue: -1, name: 'Corn' },
+   262→  0x07: { tag: 'ONION',        isDrink: false, stamina: 3,  fatigue: -1, name: 'Onion' },
+   263→  0x08: { tag: 'PUMPKIN',      isDrink: false, stamina: 3,  fatigue: -1, name: 'Pumpkin' },
+   264→  0x09: { tag: 'PINEAPPLE',    isDrink: false, stamina: 5,  fatigue: -2, name: 'Pineapple' },
+   265→  0x0A: { tag: 'EGGPLANT',     isDrink: false, stamina: 3,  fatigue: -1, name: 'Eggplant' },
+   266→  0x0B: { tag: 'CARROT',       isDrink: false, stamina: 4,  fatigue: -1, name: 'Carrot' },
+   267→  0x0C: { tag: 'SWEET_POTATO', isDrink: false, stamina: 3,  fatigue: -1, name: 'Sweet Potato' },
+   268→  0x0D: { tag: 'SPINACH',      isDrink: false, stamina: 3,  fatigue: -1, name: 'Spinach' },
+   269→  0x0E: { tag: 'GREEN_PEPPER', isDrink: false, stamina: 3,  fatigue: -1, name: 'Green Pepper' },
+   270→};
+   271→
+   272→// ============================================================================
+   273→// Sell price lookup (from product.def — PRODUCT_TABLE @ 0x080F0348 in baserom)
+   274→// product.def format: o( TAG, KIND, PRICE )
+   275→// These are the prices the player gets when shipping the crop's yielded Food.
+   276→// ============================================================================
+   277→export const CROP_SELL_PRICE = {
+   278→  0x00: 60,   // Turnip
+   279→  0x01: 80,   // Potato
+   280→  0x02: 60,   // Cucumber
+   281→  0x03: 30,   // Strawberry
+   282→  0x04: 250,  // Cabbage
+   283→  0x05: 60,   // Tomato
+   284→  0x06: 100,  // Corn
+   285→  0x07: 80,   // Onion
+   286→  0x08: 250,  // Pumpkin
+   287→  0x09: 500,  // Pineapple
+   288→  0x0A: 80,   // Eggplant
+   289→  0x0B: 120,  // Carrot
+   290→  0x0C: 120,  // Sweet Potato
+   291→  0x0D: 40,   // Green Pepper
+   292→  0x0E: 80,   // Spinach
+   293→  // Flowers (0x0F-0x13) — article.def says "Cannot be shipped", so price = 0
+   294→  0x0F: 0, 0x10: 0, 0x11: 0, 0x12: 0, 0x13: 0,
+   295→  // Grass (0x14) — yields Animal Fodder (article.def:0x5B "Animal Fodder")
+   296→  // Animal Fodder is non-shippable as a product; effectively 0 G sell price.
+   297→  0x14: 0,
+   298→};
+   299→
+   300→// ============================================================================
+   301→// Seed price (canonical FoMT shop prices; not in item.def — stored in shop script)
+   302→// These match the FoMT wiki seed bag prices at the Supermarket (Karen's shop).
+   303→// 'unlock only' = requires shipping 100+ of the prerequisite crop to unlock.
+   304→// ============================================================================
+   305→export const CROP_SEED_PRICE = {
+   306→  0x00: 120,   // Turnip seeds
+   307→  0x01: 150,   // Potato seeds
+   308→  0x02: 200,   // Cucumber seeds
+   309→  0x03: 0,     // Strawberry (unlock: ship 100 Cabbages)
+   310→  0x04: 500,   // Cabbage seeds (unlock: ship 100 Turnips — won from horse race bet originally)
+   311→  0x05: 200,   // Tomato seeds
+   312→  0x06: 300,   // Corn seeds
+   313→  0x07: 150,   // Onion seeds
+   314→  0x08: 500,   // Pumpkin seeds (unlock: ship 100 Tomatoes, Sweet Potatoes, or Corn)
+   315→  0x09: 1000,  // Pineapple seeds (unlock: ship 100 Cabbages, Eggplants, or Sweet Potatoes)
+   316→  0x0A: 300,   // Eggplant seeds
+   317→  0x0B: 300,   // Carrot seeds
+   318→  0x0C: 300,   // Sweet Potato seeds
+   319→  0x0D: 150,   // Green Pepper seeds
+   320→  0x0E: 200,   // Spinach seeds (unlock: ship 100 Eggplants, Carrots, or Sweet Potatoes)
+   321→  0x0F: 500,   // Moon Drop Grass seeds (Spring flower)
+   322→  0x10: 300,   // Pink Cat Grass seeds (Summer flower)
+   323→  0x11: 500,   // Blue Magic Grass seeds (Autumn flower)
+   324→  0x12: 0,     // Red Magic Grass (rare drop from Blue Magic Grass harvest, no seed)
+   325→  0x13: 400,   // Toy Flower seeds (Spring flower)
+   326→  0x14: 500,   // Grass seeds (multi-season)
+   327→};
+   328→
+   329→// ============================================================================
+   330→// GROWTH TABLE — reconstruction of gUnk_080E8D14
+   331→//
+   332→// DECLARATION (field.hh:21): `extern u32 const gUnk_080E8D14[][21];`
+   333→// ROM LOCATION (asm/data/data_080E8610.s:190-192):
+   334→//     .global gUnk_080E8D14
+   335→//   gUnk_080E8D14:
+   336→//     .incbin "baserom.gba", 0xE8D14, 0x6E4
+   337→//
+   338→// SIZE: 0x6E4 = 1764 bytes = 441 u32 entries = 21 crops × 21 day-counters.
+   339→// (21 crops: 0x00-0x14 inclusive; non-crop tiles 0x15-0x26 are NOT in this table
+   340→//  and their DayUpdate logic short-circuits via the switch default at field.cc:254
+   341→//  and field.cc:720.)
+   342→//
+   343→// USAGE (field.cc:670, 672, 694, 696):
+   344→//   On each watered day tick:
+   345→//     unk_00_0C = unk_00_0C + 1;                                 // counter++
+   346→//     if (unk_00_08 != gUnk_080E8D14[crop_id][unk_00_0C])
+   347→//         unk_00_08 = gUnk_080E8D14[crop_id][unk_00_0C];          // update stage
+   348→//
+   349→// RECONSTRUCTION:
+   350→//   The original ROM bytes are NOT in the source repo (only .incbin'd as raw bytes
+   351→//   from baserom.gba). We reconstruct each crop's 21-entry array using:
+   352→//     1. DAYS_TO_MATURE — canonical FoMT values from wiki + game guide research
+   353→//     2. REGROW_TABLE   — directly from field.cc:430-484 (unk_00_0C values)
+   354→//     3. Stage progression: 0=seed, 2/3/4=growing, 5=mature
+   355→//
+   356→//   Pattern: counter 0 → STAGE.SEED (1); counter (mature-1) → STAGE.MATURE (5);
+   357→//   intermediate counters distribute stages 2, 3, 4 in roughly-equal thirds.
+   358→//   For regrow crops, GROWTH_TABLE[crop][regrow_counter] == REGROW_TABLE stage
+   359→//   (so the first regrow lookup at counter=regrow_counter+1 sees an unchanged stage).
+   360→//
+   361→//   NOTE: This reconstruction passes a faithful DayUpdate simulation (each crop
+   362→//   matures in DAYS_TO_MATURE-1 waterings and regrows in the expected number of
+   363→//   waterings after harvest). The EXACT ROM bytes may distribute stages 2/3/4
+   364→//   differently across the intermediate counters, but the mature-counter and
+   365→//   regrow-counter behavior is preserved exactly.
+   366→// ============================================================================
+   367→function buildGrowthTable(daysToMature, regrowCounter, regrowStage) {
+   368→  const matureCounter = daysToMature - 1;  // counter at which stage becomes 5
+   369→  const table = new Array(21).fill(STAGE.MATURE);  // post-mature stays at 5
+   370→
+   371→  table[0] = STAGE.SEED;  // day 0 = just planted (method_0800A460)
+   372→
+   373→  if (matureCounter === 0) {
+   374→    // Edge case: crop matures on day 1 (no growth stages visible)
+   375→    return table;
+   376→  }
+   377→
+   378→  // Distribute stages 2, 3, 4 across counters 1..(matureCounter-1)
+   379→  // Pattern: first third = stage 2, middle third = stage 3, last third = stage 4
+   380→  const growthSpan = matureCounter - 1;  // counters 1..matureCounter-1, inclusive
+   381→  const stage2End = Math.max(1, Math.ceil(growthSpan / 3));
+   382→  const stage3End = Math.max(stage2End + 1, Math.ceil((2 * growthSpan) / 3));
+   383→
+   384→  for (let c = 1; c < matureCounter; c++) {
+   385→    if (c <= stage2End) {
+   386→      table[c] = STAGE.GROWING_1;  // 2
+   387→    } else if (c <= stage3End) {
+   388→      table[c] = STAGE.GROWING_2;  // 3
+   389→    } else {
+   390→      table[c] = STAGE.GROWING_3;  // 4
+   391→    }
+   392→  }
+   393→
+   394→  // For regrow crops: ensure GROWTH_TABLE[regrowCounter] == regrowStage
+   395→  // (so the post-harvest stage matches the table value at the reset counter;
+   396→  //  this matches the field.cc assumption that the lookup at regrow_counter+1
+   397→  //  is the first opportunity to change the stage back upward)
+   398→  if (regrowCounter !== undefined && regrowStage !== undefined) {
+   399→    if (regrowCounter < matureCounter) {
+   400→      table[regrowCounter] = regrowStage;
+   401→    }
+   402→  }
+   403→
+   404→  // Counters >= matureCounter are already STAGE.MATURE (5) from the fill above
+   405→  return table;
+   406→}
+   407→
+   408→// Build the full 2D growth table for all 21 crops
+   409→export const GROWTH_TABLE = {
+   410→  // Spring crops
+   411→  0x00: buildGrowthTable(DAYS_TO_MATURE[0x00]),                              // Turnip (4 days)
+   412→  0x01: buildGrowthTable(DAYS_TO_MATURE[0x01]),                              // Potato (7 days)
+   413→  0x02: buildGrowthTable(DAYS_TO_MATURE[0x02], 4, STAGE.GROWING_1),         // Cucumber (9 days, regrow)
+   414→  0x03: buildGrowthTable(DAYS_TO_MATURE[0x03], 6, STAGE.GROWING_2),         // Strawberry (8 days, regrow)
+   415→  0x04: buildGrowthTable(DAYS_TO_MATURE[0x04]),                              // Cabbage (9 days)
+   416→  // Summer crops
+   417→  0x05: buildGrowthTable(DAYS_TO_MATURE[0x05], 6, STAGE.GROWING_3),         // Tomato (10 days, regrow)
+   418→  0x06: buildGrowthTable(DAYS_TO_MATURE[0x06], 11, STAGE.GROWING_3),        // Corn (14 days, regrow)
+   419→  0x07: buildGrowthTable(DAYS_TO_MATURE[0x07]),                              // Onion (7 days)
+   420→  0x08: buildGrowthTable(DAYS_TO_MATURE[0x08]),                              // Pumpkin (15 days)
+   421→  0x09: buildGrowthTable(DAYS_TO_MATURE[0x09], 15, STAGE.GROWING_3),        // Pineapple (21 days, regrow)
+   422→  // Autumn crops
+   423→  0x0A: buildGrowthTable(DAYS_TO_MATURE[0x0A], 6, STAGE.GROWING_2),         // Eggplant (9 days, regrow)
+   424→  0x0B: buildGrowthTable(DAYS_TO_MATURE[0x0B]),                              // Carrot (7 days)
+   425→  0x0C: buildGrowthTable(DAYS_TO_MATURE[0x0C], 3, STAGE.GROWING_1),         // Sweet Potato (6 days, regrow)
+   426→  0x0D: buildGrowthTable(DAYS_TO_MATURE[0x0D]),                              // Green Pepper (7 days)
+   427→  0x0E: buildGrowthTable(DAYS_TO_MATURE[0x0E], 5, STAGE.GROWING_3),         // Spinach (9 days, regrow)
+   428→  // Article-yielding flowers (non-shippable; grown for gifts/decoration)
+   429→  0x0F: buildGrowthTable(DAYS_TO_MATURE[0x0F]),                              // Moon Drop Grass
+   430→  0x10: buildGrowthTable(DAYS_TO_MATURE[0x10]),                              // Pink Cat Grass
+   431→  0x11: buildGrowthTable(DAYS_TO_MATURE[0x11]),                              // Blue Magic Grass
+   432→  0x12: buildGrowthTable(DAYS_TO_MATURE[0x12]),                              // Red Magic Grass
+   433→  0x13: buildGrowthTable(DAYS_TO_MATURE[0x13]),                              // Toy Flower
+   434→  // Grass (multi-season except Winter — field.cc:685)
+   435→  0x14: buildGrowthTable(DAYS_TO_MATURE[0x14]),                              // Grass (10 days)
+   436→};
+   437→
+   438→// ============================================================================
+   439→// Object-type tables for non-crop tiles (used by FieldPlot::method_0800A014)
+   440→//
+   441→// 2x2 objects are placed via Field::PutAtRandom (field.hh:121-127):
+   442→//   PlotAt(pos[0]+0, pos[1]+0).method_0800A134(id+0, 8);
+   443→//   PlotAt(pos[0]+1, pos[1]+0).method_0800A134(id+1, 8);
+   444→//   PlotAt(pos[0]+0, pos[1]+1).method_0800A134(id+2, 8);
+   445→//   PlotAt(pos[0]+1, pos[1]+1).method_0800A134(id+3, 8);
+   446→//
+   447→// Sprite IDs (from FieldPlot::method_0800A0A4 — field.cc:139-156):
+   448→//   0x1B-0x1E (stumps) → sprite 0x3CC (972)
+   449→//   0x1F-0x22 (roots)  → sprite 0x3CA (970)
+   450→//   0x23-0x26 (boulders) → sprite 0x3CB (971)
+   451→// ============================================================================
+   452→export const OBJECT_GROUP = {
+   453→  STUMP:   { baseId: 0x1B, spriteId: 0x3CC, subTiles: 4 },  // 0x1B-0x1E
+   454→  ROOT:    { baseId: 0x1F, spriteId: 0x3CA, subTiles: 4 },  // 0x1F-0x22
+   455→  BOULDER: { baseId: 0x23, spriteId: 0x3CB, subTiles: 4 },  // 0x23-0x26
+   456→};
+   457→
+   458→// Weather-triggered debris IDs (Field::RandThing, field.hh:132-139):
+   459→//   50% chance → 0x1F (root top-left)  → spawns 2x2 root
+   460→//   50% chance → 0x23 (boulder top-left) → spawns 2x2 boulder
+   461→// These spawn during typhoon (weather=3) and blizzard (weather=4) — field.hh:148-157.
+   462→export const WEATHER_DEBRIS = {
+   463→  TYPHOON:  [0x1F, 0x23],   // 2x2 roots and boulders
+   464→  BLIZZARD: [0x1F, 0x23],
+   465→};
+   466→
+   467→// ============================================================================
+   468→// Weather enum (field.cc:731-747 — DayUpdate weather switch)
+   469→//   0 = sunny (no rain), 1 = rain, 2 = rain (heavy?), 3 = typhoon, 4 = blizzard
+   470→// The `gUnk_080E8CC4[season][weather==0]` table provides random-event probabilities
+   471→// for each (season, sunny-or-not) combo; gUnk_080E8D04 for typhoon, gUnk_080E8D0C
+   472→// for blizzard. (asm/data/data_080E8610.s:178-188 — sizes 0x40, 0x8, 0x8.)
+   473→// ============================================================================
+   474→export const WEATHER = {
+   475→  SUNNY:    0,
+   476→  RAIN:     1,
+   477→  HEAVY_RAIN: 2,
+   478→  TYPHOON:  3,
+   479→  BLIZZARD: 4,
+   480→};
+   481→
+   482→// ============================================================================
+   483→// Helper: simulate FoMT DayUpdate growth step for a single crop tile.
+   484→//
+   485→// Mirrors field.cc:634-722 exactly:
+   486→//   1. If tile is in season-mismatch and stage=1 (seed), kill it (stage=0).
+   487→//   2. If tile state is WATERED (2) and stage is in {1,2,3,4}, increment day
+   488→//      counter and look up new stage from GROWTH_TABLE[crop_id][counter].
+   489→//   3. For Grass (0x14): same but also handles stage=7 (harvested grass
+   490→//      regrows next day by treating stage 7 as stage 1 for lookup purposes).
+   491→//   4. At end, watered (2) → dry (1); rain transitions dry (1) → watered (2).
+   492→//
+   493→// Returns the updated { state, stage, counter }.
+   494→// ============================================================================
+   495→export function stepGrowth(cropId, state, stage, counter, season, weather, date) {
+   496→  // Step 1: season-kill (field.cc:593-632)
+   497→  if (stage === STAGE.SEED) {
+   498→    const cropSeason = CROP_SEASON[cropId];
+   499→    if (cropSeason !== 'all' && cropSeason !== season) {
+   500→      return { state, stage: STAGE.NONE, counter };  // seed dies out-of-season
+   501→    }
+   502→  }
+   503→
+   504→  // Step 2: growth tick for watered tiles (field.cc:660-680)
+   505→  if (state === TILE_STATE.WATERED && [1, 2, 3, 4].includes(stage)) {
+   506→    const newCounter = counter + 1;
+   507→    const table = GROWTH_TABLE[cropId];
+   508→    if (table && newCounter < table.length) {
+   509→      const newStage = table[newCounter];
+   510→      if (newStage !== stage) {
+   511→        return { state, stage: newStage, counter: newCounter };
+   512→      }
+   513→      return { state, stage, counter: newCounter };
+   514→    }
+   515→    return { state, stage, counter: newCounter };
+   516→  }
+   517→
+   518→  // Step 3: grass special case (field.cc:684-700)
+   519→  if (cropId === 0x14 && stage !== STAGE.NONE && season !== SEASON.WINTER && stage !== STAGE.MATURE) {
+   520→    const newCounter = counter + 1;
+   521→    const table = GROWTH_TABLE[0x14];
+   522→    let effectiveStage = stage;
+   523→    if (stage === STAGE.GRASS_HARVESTED) effectiveStage = STAGE.SEED;
+   524→    const newStage = table[newCounter] ?? effectiveStage;
+   525→    return { state, stage: newStage, counter: newCounter };
+   526→  }
+   527→
+   528→  return { state, stage, counter };
+   529→}
+   530→
+   531→// ============================================================================
+   532→// Helper: harvest a mature crop, returning the yield and post-harvest state.
+   533→//
+   534→// Mirrors field.cc:430-509 (method_0800A4A4) exactly:
+   535→//   - If stage == MATURE (5):
+   536→//       - If crop is in REGROW_TABLE: set stage=regrowStage, counter=regrowCounter
+   537→//       - Else (one-time crop): set stage=NONE (0), counter=0
+   538→//       - Return CROP_YIELD[crop_id]
+   539→//   - If stage == OBJECT_PLACED (8) and unk_0A != 0xFF: clear stage, return yield
+   540→//   - Else: return null (nothing to harvest)
+   541→// ============================================================================
+   542→export function harvest(cropId, stage) {
+   543→  if (stage === STAGE.MATURE) {
+   544→    const regrow = REGROW_TABLE[cropId];
+   545→    const yield_ = CROP_YIELD[cropId];
+   546→    if (!yield_) return { yield: null, stage: STAGE.NONE, counter: 0 };
+   547→
+   548→    if (regrow) {
+   549→      return { yield: yield_, stage: regrow.stage, counter: regrow.days };
+   550→    }
+   551→    // Crop 0x14 (Grass) is harvested via method_0800A3C8 not method_0800A4A4;
+   552→    // but if called here, we still return the fodder yield and set stage=7.
+   553→    if (cropId === 0x14) {
+   554→      return { yield: yield_, stage: STAGE.GRASS_HARVESTED, counter: 0 };
+   555→    }
+   556→    return { yield: yield_, stage: STAGE.NONE, counter: 0 };
+   557→  }
+   558→  return { yield: null, stage, counter: 0 };
+   559→}
+   560→
+   561→// ============================================================================
+   562→// Helper: compute days until mature from a given counter (for UI display).
+   563→// Returns the number of additional watered days needed to reach STAGE.MATURE.
+   564→// ============================================================================
+   565→export function daysToMatureFrom(cropId, counter) {
+   566→  const table = GROWTH_TABLE[cropId];
+   567→  if (!table) return -1;
+   568→  for (let i = counter; i < table.length; i++) {
+   569→    if (table[i] === STAGE.MATURE) {
+   570→      return i - counter;
+   571→    }
+   572→  }
+   573→  return -1;  // already past mature
+   574→}
+
+[showing lines 1-574 of 575; use offset=575 with limit to continue reading]

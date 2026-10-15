@@ -1,0 +1,10 @@
+{
+  "name": "nobar-lk21-resolver",
+  "version": "1.0.0",
+  "private": true,
+  "description": "lk21 stream resolver — AES-256-GCM decrypts putarin.biz player config, returns CORS-open HLS URL",
+  "scripts": {
+    "dev": "bun --hot index.ts",
+    "start": "bun index.ts"
+  }
+}

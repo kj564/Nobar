@@ -1,0 +1,852 @@
+     1→#include "m4a.h"
+     2→
+     3→#include "gbaio.h"
+     4→#include "gbasvc.h"
+     5→
+     6→#include "data/m4a_config.h"
+     7→
+     8→#define SOUND_INFO_PTR (*(struct SoundInfo **)0x3007FF0)
+     9→
+    10→#define MPLAY_JUMP_TABLE_FUNC(n) (*(gMPlayJumpTable + (n)))
+    11→
+    12→// m4a_1
+    13→extern u32 MultByQ32(u32 multiplier, u32 multiplicand);
+    14→extern void SoundMain(void);
+    15→extern void SoundMainRam_load(struct SoundInfo * sound_info);
+    16→extern void RealClear64byte(void);
+    17→extern void RealClearChain(void * x);
+    18→extern void MPlayJumpTableCopy(MPlayFunc * mplay_jump_table);
+    19→extern void MPlayMain(struct MusicPlayer * music_player);
+    20→extern void TrackStop(struct MusicPlayer * music_player, struct MusicPlayerTrack * track);
+    21→
+    22→// m4a
+    23→extern void MPlayContinue(struct MusicPlayer * music_player);
+    24→extern void FadeOutBody(struct MusicPlayer * music_player);
+    25→extern void TrkVolPitSet(struct MusicPlayer * music_player, struct MusicPlayerTrack * track);
+    26→extern void MPlayFadeOut(struct MusicPlayer * music_player, u16 speed);
+    27→extern void ClearChain(void * x);
+    28→extern void Clear64byte(void * addr);
+    29→extern void SoundInit(struct SoundInfo * soundInfo);
+    30→extern void MPlayExtender(struct CgbChannel * cgb_channels);
+    31→extern void MPlayOpen(struct MusicPlayer * music_player, struct MusicPlayerTrack * track, u8 a3);
+    32→extern void CgbSound(void);
+    33→extern void CgbOscOff(u8);
+    34→extern void CgbModVol(struct CgbChannel * chan);
+    35→extern u32 MidiKeyToCgbFreq(u8, u8, u8);
+    36→extern void DummyFunc(void);
+    37→extern void SampleFreqSet(u32 freq);
+    38→extern void ClearModM(struct MusicPlayerTrack * track);
+    39→
+    40→// sound command handler functions
+    41→extern void ply_fine(struct MusicPlayer *, struct MusicPlayerTrack *);
+    42→extern void ply_goto(struct MusicPlayer *, struct MusicPlayerTrack *);
+    43→extern void ply_patt(struct MusicPlayer *, struct MusicPlayerTrack *);
+    44→extern void ply_pend(struct MusicPlayer *, struct MusicPlayerTrack *);
+    45→extern void ply_rept(struct MusicPlayer *, struct MusicPlayerTrack *);
+    46→extern void ply_memacc(struct MusicPlayer *, struct MusicPlayerTrack *);
+    47→extern void ply_prio(struct MusicPlayer *, struct MusicPlayerTrack *);
+    48→extern void ply_tempo(struct MusicPlayer *, struct MusicPlayerTrack *);
+    49→extern void ply_keysh(struct MusicPlayer *, struct MusicPlayerTrack *);
+    50→extern void ply_voice(struct MusicPlayer *, struct MusicPlayerTrack *);
+    51→extern void ply_vol(struct MusicPlayer *, struct MusicPlayerTrack *);
+    52→extern void ply_pan(struct MusicPlayer *, struct MusicPlayerTrack *);
+    53→extern void ply_bend(struct MusicPlayer *, struct MusicPlayerTrack *);
+    54→extern void ply_bendr(struct MusicPlayer *, struct MusicPlayerTrack *);
+    55→extern void ply_lfos(struct MusicPlayer *, struct MusicPlayerTrack *);
+    56→extern void ply_lfodl(struct MusicPlayer *, struct MusicPlayerTrack *);
+    57→extern void ply_mod(struct MusicPlayer *, struct MusicPlayerTrack *);
+    58→extern void ply_modt(struct MusicPlayer *, struct MusicPlayerTrack *);
+    59→extern void ply_tune(struct MusicPlayer *, struct MusicPlayerTrack *);
+    60→extern void ply_port(struct MusicPlayer *, struct MusicPlayerTrack *);
+    61→extern void ply_xcmd(struct MusicPlayer *, struct MusicPlayerTrack *);
+    62→extern void ply_endtie(struct MusicPlayer *, struct MusicPlayerTrack *);
+    63→extern void ply_note(u32 note_cmd, struct MusicPlayer *, struct MusicPlayerTrack *);
+    64→
+    65→// extended sound command handler functions
+    66→extern void ply_xxx(struct MusicPlayer *, struct MusicPlayerTrack *);
+    67→extern void ply_xwave(struct MusicPlayer *, struct MusicPlayerTrack *);
+    68→extern void ply_xtype(struct MusicPlayer *, struct MusicPlayerTrack *);
+    69→extern void ply_xatta(struct MusicPlayer *, struct MusicPlayerTrack *);
+    70→extern void ply_xdeca(struct MusicPlayer *, struct MusicPlayerTrack *);
+    71→extern void ply_xsust(struct MusicPlayer *, struct MusicPlayerTrack *);
+    72→extern void ply_xrele(struct MusicPlayer *, struct MusicPlayerTrack *);
+    73→extern void ply_xiecv(struct MusicPlayer *, struct MusicPlayerTrack *);
+    74→extern void ply_xiecl(struct MusicPlayer *, struct MusicPlayerTrack *);
+    75→extern void ply_xleng(struct MusicPlayer *, struct MusicPlayerTrack *);
+    76→extern void ply_xswee(struct MusicPlayer *, struct MusicPlayerTrack *);
+    77→
+    78→SECTION(".bss") ALIGN(4) u8 SoundMainRam[0x400] = { 0 };
+    79→
+    80→SECTION(".gSoundInfo")
+    81→struct SoundInfo gSoundInfo = { 0 };
+    82→
+    83→SECTION(".gMPlayJumpTable")
+    84→MPlayFunc gMPlayJumpTable[36] = { 0 };
+    85→
+    86→SECTION(".gCgbChans")
+    87→struct CgbChannel gCgbChans[4] = { 0 };
+    88→
+    89→SECTION(".gMPlayMemAccArea")
+    90→u8 gMPlayMemAccArea[0x10] = { 0 };
+    91→
+    92→typedef void (*XcmdFunc)(struct MusicPlayer *, struct MusicPlayerTrack *);
+    93→
+    94→extern XcmdFunc const gXcmdTable[];
+    95→
+    96→extern u8 const gScaleTable[];
+    97→extern u32 const gFreqTable[];
+    98→extern u16 const gPcmSamplesPerVBlankTable[];
+    99→
+   100→extern u8 const gCgbScaleTable[];
+   101→extern i16 const gCgbFreqTable[];
+   102→extern u8 const gNoiseTable[];
+   103→
+   104→extern u8 const gScaleTable[];
+   105→extern u32 const gFreqTable[];
+   106→
+   107→extern const u8 gCgb3Vol[];
+   108→
+   109→u32 MidiKeyToFreq(struct WaveData * wav, u8 key, u8 fine_adjust)
+   110→{
+   111→    u32 val1;
+   112→    u32 val2;
+   113→    u32 fine_adjust_shifted = fine_adjust << 24;
+   114→
+   115→    if (key > 178)
+   116→    {
+   117→        key = 178;
+   118→        fine_adjust_shifted = 255 << 24;
+   119→    }
+   120→
+   121→    val1 = gScaleTable[key];
+   122→    val1 = gFreqTable[val1 & 0xF] >> (val1 >> 4);
+   123→
+   124→    val2 = gScaleTable[key + 1];
+   125→    val2 = gFreqTable[val2 & 0xF] >> (val2 >> 4);
+   126→
+   127→    return MultByQ32(wav->freq, val1 + MultByQ32(val2 - val1, fine_adjust_shifted));
+   128→}
+   129→
+   130→void UnusedDummyFunc(void) {}
+   131→
+   132→void MPlayContinue(struct MusicPlayer * music_player)
+   133→{
+   134→    if (music_player->ident == ID_NUMBER)
+   135→    {
+   136→        music_player->ident++;
+   137→        music_player->status &= ~MUSICPLAYER_STATUS_PAUSE;
+   138→        music_player->ident = ID_NUMBER;
+   139→    }
+   140→}
+   141→
+   142→void MPlayFadeOut(struct MusicPlayer * music_player, u16 speed)
+   143→{
+   144→    if (music_player->ident == ID_NUMBER)
+   145→    {
+   146→        music_player->ident++;
+   147→        music_player->fade_oc = speed;
+   148→        music_player->fade_oi = speed;
+   149→        music_player->fade_ov = 64 << FADE_VOL_SHIFT;
+   150→        music_player->ident = ID_NUMBER;
+   151→    }
+   152→}
+   153→
+   154→void m4aSoundInit(void)
+   155→{
+   156→    int i;
+   157→
+   158→    CpuCopy32(((void *)(((iptr)SoundMainRam_load) & ~1)), SoundMainRam, sizeof(SoundMainRam));
+   159→
+   160→    SoundInit(&gSoundInfo);
+   161→    MPlayExtender(gCgbChans);
+   162→    m4aSoundMode(SOUND_MODE);
+   163→
+   164→    for (i = 0; i < NUM_MUSIC_PLAYERS; i++)
+   165→    {
+   166→        struct MusicPlayer * music_player = gMusicPlayerTable[i].music_player;
+   167→        MPlayOpen(music_player, gMusicPlayerTable[i].track, gMusicPlayerTable[i].num_tracks);
+   168→        music_player->unk_B = gMusicPlayerTable[i].unk_A;
+   169→        music_player->mem_acc_area = gMPlayMemAccArea;
+   170→    }
+   171→}
+   172→
+   173→void m4aSoundMain(void)
+   174→{
+   175→    SoundMain();
+   176→}
+   177→
+   178→void m4aSongNumStart(u16 n)
+   179→{
+   180→    struct MusicPlayerEnt const * music_player_table = gMusicPlayerTable;
+   181→    struct SongEnt const * song_table = gSongTable;
+   182→    struct SongEnt const * song_ent = song_table + n;
+   183→    struct MusicPlayerEnt const * music_player_ent = music_player_table + song_ent->ms;
+   184→
+   185→    m4aMPlayStart(music_player_ent->music_player, song_ent->song);
+   186→}
+   187→
+   188→void m4aSongNumStartOrChange(u16 n)
+   189→{
+   190→    struct MusicPlayerEnt const * music_player_table = gMusicPlayerTable;
+   191→    struct SongEnt const * song_table = gSongTable;
+   192→    struct SongEnt const * song_ent = song_table + n;
+   193→    struct MusicPlayerEnt const * music_player_ent = music_player_table + song_ent->ms;
+   194→
+   195→    if (music_player_ent->music_player->song != song_ent->song)
+   196→    {
+   197→        m4aMPlayStart(music_player_ent->music_player, song_ent->song);
+   198→    }
+   199→    else
+   200→    {
+   201→        if ((music_player_ent->music_player->status & MUSICPLAYER_STATUS_TRACK) == 0 ||
+   202→            ((music_player_ent->music_player->status & MUSICPLAYER_STATUS_PAUSE) != 0))
+   203→        {
+   204→            m4aMPlayStart(music_player_ent->music_player, song_ent->song);
+   205→        }
+   206→    }
+   207→}
+   208→
+   209→void m4aSongNumStartOrContinue(u16 n)
+   210→{
+   211→    struct MusicPlayerEnt const * music_player_table = gMusicPlayerTable;
+   212→    struct SongEnt const * song_table = gSongTable;
+   213→    struct SongEnt const * song_ent = song_table + n;
+   214→    struct MusicPlayerEnt const * music_player_ent = music_player_table + song_ent->ms;
+   215→
+   216→    if (music_player_ent->music_player->song != song_ent->song)
+   217→        m4aMPlayStart(music_player_ent->music_player, song_ent->song);
+   218→    else if ((music_player_ent->music_player->status & MUSICPLAYER_STATUS_TRACK) == 0)
+   219→        m4aMPlayStart(music_player_ent->music_player, song_ent->song);
+   220→    else if (music_player_ent->music_player->status & MUSICPLAYER_STATUS_PAUSE)
+   221→        MPlayContinue(music_player_ent->music_player);
+   222→}
+   223→
+   224→void m4aSongNumStop(u16 n)
+   225→{
+   226→    struct MusicPlayerEnt const * music_player_table = gMusicPlayerTable;
+   227→    struct SongEnt const * song_table = gSongTable;
+   228→    struct SongEnt const * song_ent = song_table + n;
+   229→    struct MusicPlayerEnt const * music_player_ent = music_player_table + song_ent->ms;
+   230→
+   231→    if (music_player_ent->music_player->song == song_ent->song)
+   232→        m4aMPlayStop(music_player_ent->music_player);
+   233→}
+   234→
+   235→void m4aSongNumContinue(u16 n)
+   236→{
+   237→    struct MusicPlayerEnt const * music_player_table = gMusicPlayerTable;
+   238→    struct SongEnt const * song_table = gSongTable;
+   239→    struct SongEnt const * song_ent = song_table + n;
+   240→    struct MusicPlayerEnt const * music_player_ent = music_player_table + song_ent->ms;
+   241→
+   242→    if (music_player_ent->music_player->song == song_ent->song)
+   243→        MPlayContinue(music_player_ent->music_player);
+   244→}
+   245→
+   246→void m4aMPlayAllStop(void)
+   247→{
+   248→    int i;
+   249→
+   250→    for (i = 0; i < NUM_MUSIC_PLAYERS; i++)
+   251→        m4aMPlayStop(gMusicPlayerTable[i].music_player);
+   252→}
+   253→
+   254→void m4aMPlayContinue(struct MusicPlayer * music_player)
+   255→{
+   256→    MPlayContinue(music_player);
+   257→}
+   258→
+   259→void m4aMPlayAllContinue(void)
+   260→{
+   261→    int i;
+   262→
+   263→    for (i = 0; i < NUM_MUSIC_PLAYERS; i++)
+   264→        MPlayContinue(gMusicPlayerTable[i].music_player);
+   265→}
+   266→
+   267→void m4aMPlayFadeOut(struct MusicPlayer * music_player, u16 speed)
+   268→{
+   269→    MPlayFadeOut(music_player, speed);
+   270→}
+   271→
+   272→void m4aMPlayFadeOutTemporarily(struct MusicPlayer * music_player, u16 speed)
+   273→{
+   274→    if (music_player->ident == ID_NUMBER)
+   275→    {
+   276→        music_player->ident++;
+   277→        music_player->fade_oc = speed;
+   278→        music_player->fade_oi = speed;
+   279→        music_player->fade_ov = (64 << FADE_VOL_SHIFT) | TEMPORARY_FADE;
+   280→        music_player->ident = ID_NUMBER;
+   281→    }
+   282→}
+   283→
+   284→void m4aMPlayFadeIn(struct MusicPlayer * music_player, u16 speed)
+   285→{
+   286→    if (music_player->ident == ID_NUMBER)
+   287→    {
+   288→        music_player->ident++;
+   289→        music_player->fade_oc = speed;
+   290→        music_player->fade_oi = speed;
+   291→        music_player->fade_ov = (0 << FADE_VOL_SHIFT) | FADE_IN;
+   292→        music_player->status &= ~MUSICPLAYER_STATUS_PAUSE;
+   293→        music_player->ident = ID_NUMBER;
+   294→    }
+   295→}
+   296→
+   297→void m4aMPlayImmInit(struct MusicPlayer * music_player)
+   298→{
+   299→    int track_count = music_player->track_count;
+   300→    struct MusicPlayerTrack * track = music_player->tracks;
+   301→
+   302→    while (track_count > 0)
+   303→    {
+   304→        if (track->flags & MPT_FLG_EXIST)
+   305→        {
+   306→            if (track->flags & MPT_FLG_START)
+   307→            {
+   308→                Clear64byte(track);
+   309→                track->flags = MPT_FLG_EXIST;
+   310→                track->bend_range = 2;
+   311→                track->vol_x = 64;
+   312→                track->lfo_speed = 22;
+   313→                track->tone.kind = 1;
+   314→            }
+   315→        }
+   316→
+   317→        track_count--;
+   318→        track++;
+   319→    }
+   320→}
+   321→
+   322→void MPlayExtender(struct CgbChannel * cgb_channels)
+   323→{
+   324→    struct SoundInfo * sound_info;
+   325→    u32 ident;
+   326→
+   327→    REG_SOUNDCNT_X = SOUND_MASTER_ENABLE | SOUND_4_ON | SOUND_3_ON | SOUND_2_ON | SOUND_1_ON;
+   328→
+   329→    REG_SOUNDCNT_L = 0; // set master volume to zero
+   330→    REG_NR12 = 0x8;
+   331→    REG_NR22 = 0x8;
+   332→    REG_NR42 = 0x8;
+   333→    REG_NR14 = 0x80;
+   334→    REG_NR24 = 0x80;
+   335→    REG_NR44 = 0x80;
+   336→    REG_NR30 = 0;
+   337→    REG_NR50 = 0x77;
+   338→
+   339→    sound_info = SOUND_INFO_PTR;
+   340→
+   341→    ident = sound_info->ident;
+   342→
+   343→    if (ident != ID_NUMBER)
+   344→        return;
+   345→
+   346→    sound_info->ident++;
+   347→
+   348→    gMPlayJumpTable[8] = ply_memacc;
+   349→    gMPlayJumpTable[17] = ply_lfos;
+   350→    gMPlayJumpTable[19] = ply_mod;
+   351→    gMPlayJumpTable[28] = ply_xcmd;
+   352→    gMPlayJumpTable[29] = ply_endtie;
+   353→    gMPlayJumpTable[30] = SampleFreqSet;
+   354→    gMPlayJumpTable[31] = TrackStop;
+   355→    gMPlayJumpTable[32] = FadeOutBody;
+   356→    gMPlayJumpTable[33] = TrkVolPitSet;
+   357→
+   358→    sound_info->cgb_channels = cgb_channels;
+   359→    sound_info->cgb_sound_func = CgbSound;
+   360→    sound_info->cgb_osc_off_func = CgbOscOff;
+   361→    sound_info->midi_to_cgb_func = MidiKeyToCgbFreq;
+   362→    sound_info->max_lines = MAX_LINES;
+   363→
+   364→    CpuFill32(0, cgb_channels, sizeof(struct CgbChannel) * 4);
+   365→
+   366→    cgb_channels[0].type = 1;
+   367→    cgb_channels[0].pan_mask = 0x11;
+   368→    cgb_channels[1].type = 2;
+   369→    cgb_channels[1].pan_mask = 0x22;
+   370→    cgb_channels[2].type = 3;
+   371→    cgb_channels[2].pan_mask = 0x44;
+   372→    cgb_channels[3].type = 4;
+   373→    cgb_channels[3].pan_mask = 0x88;
+   374→
+   375→    sound_info->ident = ident;
+   376→}
+   377→
+   378→void MusicPlayerJumpTableCopy(void)
+   379→{
+   380→    asm("swi 0x2A");
+   381→}
+   382→
+   383→void ClearChain(void * x)
+   384→{
+   385→    void (*func)(void *) = MPLAY_JUMP_TABLE_FUNC(34);
+   386→    func(x);
+   387→}
+   388→
+   389→void Clear64byte(void * x)
+   390→{
+   391→    void (*func)(void *) = MPLAY_JUMP_TABLE_FUNC(35);
+   392→    func(x);
+   393→}
+   394→
+   395→void SoundInit(struct SoundInfo * sound_info)
+   396→{
+   397→    sound_info->ident = 0;
+   398→
+   399→    if (REG_DMA1CNT & (DMA_REPEAT << 16))
+   400→        REG_DMA1CNT = ((DMA_ENABLE | DMA_START_NOW | DMA_32BIT | DMA_SRC_INC | DMA_DST_FIXED) << 16) | 4;
+   401→
+   402→    if (REG_DMA2CNT & (DMA_REPEAT << 16))
+   403→        REG_DMA2CNT = ((DMA_ENABLE | DMA_START_NOW | DMA_32BIT | DMA_SRC_INC | DMA_DST_FIXED) << 16) | 4;
+   404→
+   405→    REG_DMA1CNT_H = DMA_32BIT;
+   406→    REG_DMA2CNT_H = DMA_32BIT;
+   407→    REG_SOUNDCNT_X = SOUND_MASTER_ENABLE | SOUND_4_ON | SOUND_3_ON | SOUND_2_ON | SOUND_1_ON;
+   408→    REG_SOUNDCNT_H =
+   409→        SOUND_B_FIFO_RESET | SOUND_B_TIMER_0 | SOUND_B_LEFT_OUTPUT | SOUND_A_FIFO_RESET | SOUND_A_TIMER_0 | SOUND_A_RIGHT_OUTPUT | SOUND_ALL_MIX_FULL;
+   410→    REG_SOUNDBIAS_H = (REG_SOUNDBIAS_H & 0x3F) | 0x40;
+   411→
+   412→    REG_DMA1SAD = (uptr)sound_info->pcm_buffer;
+   413→    REG_DMA1DAD = (uptr)&REG_FIFO_A;
+   414→    REG_DMA2SAD = (uptr)sound_info->pcm_buffer + PCM_DMA_BUF_SIZE;
+   415→    REG_DMA2DAD = (uptr)&REG_FIFO_B;
+   416→
+   417→    SOUND_INFO_PTR = sound_info;
+   418→    CpuFill32(0, sound_info, sizeof(struct SoundInfo));
+   419→
+   420→    sound_info->max_channels = 8;
+   421→    sound_info->master_volume = 15;
+   422→    sound_info->plynote = ply_note;
+   423→    sound_info->cgb_sound_func = (CgbSoundFunc)DummyFunc;
+   424→    sound_info->cgb_osc_off_func = (CgbOscOffFunc)DummyFunc;
+   425→    sound_info->midi_to_cgb_func = (MidiKeyToCgbFreqFunc)DummyFunc;
+   426→    sound_info->ext_vol_pit_func = (ExtVolPitFunc)DummyFunc;
+   427→
+   428→    MPlayJumpTableCopy(gMPlayJumpTable);
+   429→
+   430→    sound_info->mplay_jump_table = gMPlayJumpTable;
+   431→
+   432→    SampleFreqSet(SOUND_MODE_FREQ_13379);
+   433→
+   434→    sound_info->ident = ID_NUMBER;
+   435→}
+   436→
+   437→void SampleFreqSet(u32 freq)
+   438→{
+   439→    struct SoundInfo * sound_info = SOUND_INFO_PTR;
+   440→
+   441→    freq = (freq & 0xF0000) >> 16;
+   442→    sound_info->freq = freq;
+   443→    sound_info->pcm_samples_per_vblank = gPcmSamplesPerVBlankTable[freq - 1];
+   444→    sound_info->pcm_dma_period = PCM_DMA_BUF_SIZE / sound_info->pcm_samples_per_vblank;
+   445→
+   446→    // LCD refresh rate 59.7275Hz
+   447→    sound_info->pcm_freq = (597275 * sound_info->pcm_samples_per_vblank + 5000) / 10000;
+   448→
+   449→    // CPU frequency 16.78Mhz
+   450→    sound_info->div_freq = (16777216 / sound_info->pcm_freq + 1) >> 1;
+   451→
+   452→    // Turn off timer 0.
+   453→    REG_TM0CNT_H = 0;
+   454→
+   455→    // cycles per LCD fresh 280896
+   456→    REG_TM0CNT_L = -(280896 / sound_info->pcm_samples_per_vblank);
+   457→
+   458→    m4aSoundVSyncOn();
+   459→
+   460→    while (*(volatile u8 *)&REG_VCOUNT == 159)
+   461→        ;
+   462→
+   463→    while (*(volatile u8 *)&REG_VCOUNT != 159)
+   464→        ;
+   465→
+   466→    REG_TM0CNT_H = TIMER_ENABLE | TIMER_1CLK;
+   467→}
+   468→
+   469→void m4aSoundMode(u32 mode)
+   470→{
+   471→    struct SoundInfo * sound_info = SOUND_INFO_PTR;
+   472→    u32 temp;
+   473→
+   474→    if (sound_info->ident != ID_NUMBER)
+   475→        return;
+   476→
+   477→    sound_info->ident++;
+   478→
+   479→    temp = mode & (SOUND_MODE_REVERB_SET | SOUND_MODE_REVERB_VAL);
+   480→
+   481→    if (temp)
+   482→        sound_info->reverb = temp & SOUND_MODE_REVERB_VAL;
+   483→
+   484→    temp = mode & SOUND_MODE_MAXCHN;
+   485→
+   486→    if (temp)
+   487→    {
+   488→        struct SoundChannel * chan;
+   489→
+   490→        sound_info->max_channels = temp >> SOUND_MODE_MAXCHN_SHIFT;
+   491→
+   492→        temp = MAX_DIRECTSOUND_CHANNELS;
+   493→        chan = &sound_info->chans[0];
+   494→
+   495→        while (temp != 0)
+   496→        {
+   497→            chan->flags = 0;
+   498→            temp--;
+   499→            chan++;
+   500→        }
+   501→    }
+   502→
+   503→    temp = mode & SOUND_MODE_MASVOL;
+   504→
+   505→    if (temp)
+   506→        sound_info->master_volume = temp >> SOUND_MODE_MASVOL_SHIFT;
+   507→
+   508→    temp = mode & SOUND_MODE_DA_BIT;
+   509→
+   510→    if (temp)
+   511→    {
+   512→        temp = (temp & 0x300000) >> 14;
+   513→        REG_SOUNDBIAS_H = (REG_SOUNDBIAS_H & 0x3F) | temp;
+   514→    }
+   515→
+   516→    temp = mode & SOUND_MODE_FREQ;
+   517→
+   518→    if (temp)
+   519→    {
+   520→        m4aSoundVSyncOff();
+   521→        SampleFreqSet(temp);
+   522→    }
+   523→
+   524→    sound_info->ident = ID_NUMBER;
+   525→}
+   526→
+   527→void SoundClear(void)
+   528→{
+   529→    struct SoundInfo * sound_info = SOUND_INFO_PTR;
+   530→    int i;
+   531→    void * chan;
+   532→
+   533→    if (sound_info->ident != ID_NUMBER)
+   534→        return;
+   535→
+   536→    sound_info->ident++;
+   537→
+   538→    i = MAX_DIRECTSOUND_CHANNELS;
+   539→    chan = &sound_info->chans[0];
+   540→
+   541→    while (i > 0)
+   542→    {
+   543→        ((struct SoundChannel *)chan)->flags = 0;
+   544→        i--;
+   545→        chan = (void *)((iptr)chan + sizeof(struct SoundChannel));
+   546→    }
+   547→
+   548→    chan = sound_info->cgb_channels;
+   549→
+   550→    if (chan)
+   551→    {
+   552→        i = 1;
+   553→
+   554→        while (i <= 4)
+   555→        {
+   556→            sound_info->cgb_osc_off_func(i);
+   557→            ((struct CgbChannel *)chan)->flags = 0;
+   558→            i++;
+   559→            chan = (void *)((iptr)chan + sizeof(struct CgbChannel));
+   560→        }
+   561→    }
+   562→
+   563→    sound_info->ident = ID_NUMBER;
+   564→}
+   565→
+   566→void m4aSoundVSyncOff(void)
+   567→{
+   568→    struct SoundInfo * sound_info = SOUND_INFO_PTR;
+   569→
+   570→    if (sound_info->ident >= ID_NUMBER && sound_info->ident <= ID_NUMBER + 1)
+   571→    {
+   572→        sound_info->ident += 10;
+   573→
+   574→        if (REG_DMA1CNT & (DMA_REPEAT << 16))
+   575→            REG_DMA1CNT = ((DMA_ENABLE | DMA_START_NOW | DMA_32BIT | DMA_SRC_INC | DMA_DST_FIXED) << 16) | 4;
+   576→
+   577→        if (REG_DMA2CNT & (DMA_REPEAT << 16))
+   578→            REG_DMA2CNT = ((DMA_ENABLE | DMA_START_NOW | DMA_32BIT | DMA_SRC_INC | DMA_DST_FIXED) << 16) | 4;
+   579→
+   580→        REG_DMA1CNT_H = DMA_32BIT;
+   581→        REG_DMA2CNT_H = DMA_32BIT;
+   582→
+   583→        CpuFill32(0, sound_info->pcm_buffer, sizeof(sound_info->pcm_buffer));
+   584→    }
+   585→}
+   586→
+   587→void m4aSoundVSyncOn(void)
+   588→{
+   589→    struct SoundInfo * sound_info = SOUND_INFO_PTR;
+   590→    u32 ident = sound_info->ident;
+   591→
+   592→    if (ident == ID_NUMBER)
+   593→        return;
+   594→
+   595→    REG_DMA1CNT_H = DMA_ENABLE | DMA_START_SPECIAL | DMA_32BIT | DMA_REPEAT;
+   596→    REG_DMA2CNT_H = DMA_ENABLE | DMA_START_SPECIAL | DMA_32BIT | DMA_REPEAT;
+   597→
+   598→    sound_info->pcm_dma_counter = 0;
+   599→    sound_info->ident = ident - 10;
+   600→}
+   601→
+   602→void MPlayOpen(struct MusicPlayer * music_player, struct MusicPlayerTrack * tracks, u8 track_count)
+   603→{
+   604→    struct SoundInfo * sound_info;
+   605→
+   606→    if (track_count == 0)
+   607→        return;
+   608→
+   609→    if (track_count > MAX_MUSICPLAYER_TRACKS)
+   610→        track_count = MAX_MUSICPLAYER_TRACKS;
+   611→
+   612→    sound_info = SOUND_INFO_PTR;
+   613→
+   614→    if (sound_info->ident != ID_NUMBER)
+   615→        return;
+   616→
+   617→    sound_info->ident++;
+   618→
+   619→    Clear64byte(music_player);
+   620→
+   621→    music_player->tracks = tracks;
+   622→    music_player->track_count = track_count;
+   623→    music_player->status = MUSICPLAYER_STATUS_PAUSE;
+   624→
+   625→    while (track_count != 0)
+   626→    {
+   627→        tracks->flags = 0;
+   628→        track_count--;
+   629→        tracks++;
+   630→    }
+   631→
+   632→    // append music player and MPlayMain to linked list
+   633→
+   634→    if (sound_info->mplay_head_func != NULL)
+   635→    {
+   636→        music_player->next_func = sound_info->mplay_head_func;
+   637→        music_player->next = sound_info->mplay_head;
+   638→        // NULL assignment semantically useless, but required for match
+   639→        sound_info->mplay_head_func = NULL;
+   640→    }
+   641→
+   642→    sound_info->mplay_head = music_player;
+   643→    sound_info->mplay_head_func = MPlayMain;
+   644→    sound_info->ident = ID_NUMBER;
+   645→    music_player->ident = ID_NUMBER;
+   646→}
+   647→
+   648→void m4aMPlayStart(struct MusicPlayer * music_player, struct Song * song_header)
+   649→{
+   650→    int i;
+   651→    u8 unk_B;
+   652→    struct MusicPlayerTrack * track;
+   653→
+   654→    if (music_player->ident != ID_NUMBER)
+   655→        return;
+   656→
+   657→    unk_B = music_player->unk_B;
+   658→
+   659→    if (!unk_B ||
+   660→        ((!music_player->song || !(music_player->tracks[0].flags & MPT_FLG_START)) &&
+   661→         ((music_player->status & MUSICPLAYER_STATUS_TRACK) == 0 || (music_player->status & MUSICPLAYER_STATUS_PAUSE))) ||
+   662→        (music_player->priority <= song_header->priority))
+   663→    {
+   664→        music_player->ident++;
+   665→        music_player->status = 0;
+   666→        music_player->song = song_header;
+   667→        music_player->tone = song_header->tone;
+   668→        music_player->priority = song_header->priority;
+   669→        music_player->clock = 0;
+   670→        music_player->tempo_d = 150;
+   671→        music_player->tempo_i = 150;
+   672→        music_player->tempo_u = 0x100;
+   673→        music_player->tempo_c = 0;
+   674→        music_player->fade_oi = 0;
+   675→
+   676→        i = 0;
+   677→        track = music_player->tracks;
+   678→
+   679→        while (i < song_header->track_count && i < music_player->track_count)
+   680→        {
+   681→            TrackStop(music_player, track);
+   682→            track->flags = MPT_FLG_EXIST | MPT_FLG_START;
+   683→            track->chan = 0;
+   684→            track->cmd_ptr = song_header->part[i];
+   685→            i++;
+   686→            track++;
+   687→        }
+   688→
+   689→        while (i < music_player->track_count)
+   690→        {
+   691→            TrackStop(music_player, track);
+   692→            track->flags = 0;
+   693→            i++;
+   694→            track++;
+   695→        }
+   696→
+   697→        if (song_header->reverb & SOUND_MODE_REVERB_SET)
+   698→            m4aSoundMode(song_header->reverb);
+   699→
+   700→        music_player->ident = ID_NUMBER;
+   701→    }
+   702→}
+   703→
+   704→void m4aMPlayStop(struct MusicPlayer * music_player)
+   705→{
+   706→    int i;
+   707→    struct MusicPlayerTrack * track;
+   708→
+   709→    if (music_player->ident != ID_NUMBER)
+   710→        return;
+   711→
+   712→    music_player->ident++;
+   713→    music_player->status |= MUSICPLAYER_STATUS_PAUSE;
+   714→
+   715→    i = music_player->track_count;
+   716→    track = music_player->tracks;
+   717→
+   718→    while (i > 0)
+   719→    {
+   720→        TrackStop(music_player, track);
+   721→        i--;
+   722→        track++;
+   723→    }
+   724→
+   725→    music_player->ident = ID_NUMBER;
+   726→}
+   727→
+   728→void FadeOutBody(struct MusicPlayer * music_player)
+   729→{
+   730→    int i;
+   731→    struct MusicPlayerTrack * track;
+   732→    u16 fade_ov;
+   733→
+   734→    if (music_player->fade_oi == 0)
+   735→        return;
+   736→    if (--music_player->fade_oc != 0)
+   737→        return;
+   738→
+   739→    music_player->fade_oc = music_player->fade_oi;
+   740→
+   741→    if (music_player->fade_ov & FADE_IN)
+   742→    {
+   743→        if ((u16)(music_player->fade_ov += (4 << FADE_VOL_SHIFT)) >= (64 << FADE_VOL_SHIFT))
+   744→        {
+   745→            music_player->fade_ov = (64 << FADE_VOL_SHIFT);
+   746→            music_player->fade_oi = 0;
+   747→        }
+   748→    }
+   749→    else
+   750→    {
+   751→        if ((i16)(music_player->fade_ov -= (4 << FADE_VOL_SHIFT)) <= 0)
+   752→        {
+   753→            i = music_player->track_count;
+   754→            track = music_player->tracks;
+   755→
+   756→            while (i > 0)
+   757→            {
+   758→                u32 val;
+   759→
+   760→                TrackStop(music_player, track);
+   761→
+   762→                val = TEMPORARY_FADE;
+   763→                fade_ov = music_player->fade_ov;
+   764→                val &= fade_ov;
+   765→
+   766→                if (!val)
+   767→                    track->flags = 0;
+   768→
+   769→                i--;
+   770→                track++;
+   771→            }
+   772→
+   773→            if (music_player->fade_ov & TEMPORARY_FADE)
+   774→                music_player->status |= MUSICPLAYER_STATUS_PAUSE;
+   775→            else
+   776→                music_player->status = MUSICPLAYER_STATUS_PAUSE;
+   777→
+   778→            music_player->fade_oi = 0;
+   779→            return;
+   780→        }
+   781→    }
+   782→
+   783→    i = music_player->track_count;
+   784→    track = music_player->tracks;
+   785→
+   786→    while (i > 0)
+   787→    {
+   788→        if (track->flags & MPT_FLG_EXIST)
+   789→        {
+   790→            fade_ov = music_player->fade_ov;
+   791→
+   792→            track->vol_x = (fade_ov >> FADE_VOL_SHIFT);
+   793→            track->flags |= MPT_FLG_VOLCHG;
+   794→        }
+   795→
+   796→        i--;
+   797→        track++;
+   798→    }
+   799→}
+   800→
+   801→void TrkVolPitSet(struct MusicPlayer * music_player, struct MusicPlayerTrack * track)
+   802→{
+   803→    if (track->flags & MPT_FLG_VOLSET)
+   804→    {
+   805→        int x;
+   806→        int y;
+   807→
+   808→        x = (u32)(track->vol * track->vol_x) >> 5;
+   809→
+   810→        if (track->mod_t == 1)
+   811→            x = (u32)(x * (track->mod_m + 128)) >> 7;
+   812→
+   813→        y = 2 * track->pan + track->panX;
+   814→
+   815→        if (track->mod_t == 2)
+   816→            y += track->mod_m;
+   817→
+   818→        if (y < -128)
+   819→            y = -128;
+   820→        else if (y > 127)
+   821→            y = 127;
+   822→
+   823→        track->vol_mr = (u32)((y + 128) * x) >> 8;
+   824→        track->vol_ml = (u32)((127 - y) * x) >> 8;
+   825→    }
+   826→
+   827→    if (track->flags & MPT_FLG_PITSET)
+   828→    {
+   829→        int bend = track->bend * track->bend_range;
+   830→        int x = (track->tune + bend) * 4 + (track->key_shift << 8) + (track->key_shift_x << 8) + track->pit_x;
+   831→
+   832→        if (track->mod_t == 0)
+   833→            x += 16 * track->mod_m;
+   834→
+   835→        track->key_m = x >> 8;
+   836→        track->pit_m = x;
+   837→    }
+   838→
+   839→    track->flags &= ~(MPT_FLG_PITSET | MPT_FLG_VOLSET);
+   840→}
+   841→
+   842→u32 MidiKeyToCgbFreq(u8 chan_num, u8 key, u8 fine_adjust)
+   843→{
+   844→    if (chan_num == 4)
+   845→    {
+   846→        if (key <= 20)
+   847→        {
+   848→            key = 0;
+   849→        }
+   850→        else
+
+[showing lines 1-850 of 1652; use offset=851 with limit to continue reading]

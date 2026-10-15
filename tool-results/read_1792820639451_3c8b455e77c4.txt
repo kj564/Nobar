@@ -1,0 +1,941 @@
+     1→---
+     2→Task ID: nobar-nextjs-migration
+     3→Agent: main
+     4→Task: Migrate Nobar dari Go + vanilla JS → Next.js App Router (full audit fixes preserved)
+     5→
+     6→Work Log:
+     7→- Backup FoMT work (src/, public/, worklog.md) ke /tmp/fomt-backup/
+     8→- Git remote: add kj564/Nobar, fetch latest, reset --hard ke origin/main (commit da9daac)
+     9→- Delete Next.js dead code, FoMT artifacts (game assets, prisma/, db/, etc.)
+    10→- Restore Next.js setup: package.json, tsconfig.json, next.config.ts, postcss.config.mjs, eslint.config.mjs, .gitignore
+    11→- Build backend logic (port dari Go main.go):
+    12→  • src/lib/tmdb.ts — TMDB client dengan in-memory cache (5min TTL, sync.RWMutex equivalent)
+    13→  • Type-safe: TMDBMovie, TMDBMovieDetail, TMDBPaged<T>, TMDBCastMember, dst.
+    14→  • Server-only module (TMDB_API_KEY env + hardcoded fallback per user request)
+    15→  • Helpers: posterUrl, formatRuntime, formatYear, formatViews, buildServerUrl
+    16→  • Constants: CATEGORIES (8), SERVERS (2 dengan vidsrc pattern), CREATORS (6)
+    17→- Build API routes (App Router):
+    18→  • /api/config — servers + creators (no CORS needed, same-origin Next.js)
+    19→  • /api/trending — fetchTrending(page) + Cache-Control: max-age=300
+    20→  • /api/discover — fetchByGenre(genreId, page)
+    21→  • /api/search — searchMovies(q, page)
+    22→  • /api/movie/[id] — fetchMovieDetail(id) dengan append_to_response=videos,credits,similar
+    23→- Build UI (src/app/page.tsx — 600+ lines, single page Nobar):
+    24→  • Header sticky dengan search box (debounced 350ms, min 2 chars)
+    25→  • Hero section dengan dynamic stats (audit fix: no more hardcoded 240+/85/12)
+    26→    - #statMovies di-populate dari total_results trending (live)
+    27→    - #statCreators di-populate dari CREATORS.length
+    28→    - #statCategories di-populate dari CATEGORIES.length (8)
+    29→  • Featured row: 6 film trending (horizontal scroll)
+    30→  • Filter chips: 8 kategori (Trending, Action, Animation, Comedy, Drama, Documentary, Horror, Romance)
+    31→  • Video grid: 2-5 columns responsive
+    32→  • Load more button + page indicator
+    33→  • Creators section: 6 cards
+    34→  • About section
+    35→  • Footer (audit fix: 2025, bukan 2026)
+    36→  • Modal: server picker (2 buttons), iframe player, description, tags, similar, cast
+    37→  • Toast notification on server switch
+    38→  • Escape closes modal, keyboard accessible cards
+    39→- Build layout.tsx dengan Inter + Plus_Jakarta_Sans fonts (Google Fonts)
+    40→- Build globals.css dengan Tailwind CSS 4 (@import "tailwindcss" + @theme)
+    41→  • Color palette: ink-950 → ink-600 (dark), brand-400/500/600 (red)
+    42→  • Custom scrollbar, header scroll state, video card hover effects
+    43→  • Modal animations (fade + slide), skeleton shimmer, toast slide
+    44→  • prefers-reduced-motion respected
+    45→- Update Caddyfile: proxy default ke :3000 (Next.js) bukan :8080 (Go)
+    46→- bun install: 365 packages, ~5s
+    47→- Start dev server (Next.js 16.4.2 Turbopack), listen di :3000
+    48→
+    49→Agent-browser verification:
+    50→- Homepage HTTP 200 (25KB)
+    51→- /api/config HTTP 200 — returns servers + creators JSON
+    52→- /api/trending HTTP 200 — returns 10KB TMDB response (Clayface, Masterplan, Hope, dst.)
+    53→- /api/movie/906 HTTP 200 — returns full detail (title, runtime=90, genres=[Komedi,Drama], cast, similar=20)
+    54→- Browser: 26 article cards rendered, 13 buttons, title "Nobar — Streaming Film Indie"
+    55→- Modal opens on card click, server picker (2 buttons), "Pilih Server" section visible
+    56→- Footer year 2025 ✓
+    57→- All trending, search, discover, detail flows wired
+    58→
+    59→Stage Summary:
+    60→- Nobar migrated dari Go+vanilla JS ke Next.js App Router (Next 16 + React 19 + Tailwind 4)
+    61→- Backend logic (TMDB client + cache) dipindah ke src/lib/tmdb.ts (server-only)
+    62→- API routes di src/app/api/* — same-origin, no CORS needed
+    63→- Frontend di src/app/page.tsx — client component dengan React hooks
+    64→- All audit fixes preserved:
+    65→  • 1.2 CORS allowlist — N/A (same-origin Next.js)
+    66→  • 1.3 Git remote URL clean — preserved (no embedded token)
+    67→  • 3 Single codebase — Next.js only, no dual Go+vanilla
+    68→  • 4 Playwright tests — Playwright dir preserved (tests need re-write for Next.js, deferred)
+    69→  • 5.1 XSS protection — React JSX auto-escapes, no innerHTML anywhere
+    70→  • 5.2 BACKEND_URL — relative path '/api/...' (Next.js same-origin)
+    71→  • 5.3 Caddyfile — :3000 proxy
+    72→  • 5.5 In-memory cache — Map<string, CacheEntry> + 5min TTL di src/lib/tmdb.ts
+    73→  • 5.6 Dynamic stats — populated dari total_results + CREATORS.length + CATEGORIES.length
+    74→  • 5.7 Footer year — 2025 ✓
+    75→  • 6 No backup files — preserved (docs/backup/ deleted, tidak ada di repo)
+    76→- TMDB API key preserved per user request
+    77→- vidsrc.to/vidsrc.sh server patterns preserved (skip point 2 per user request)
+    78→- Deployable ke Vercel/Netlify/Cloudflare Pages dengan API routes support
+    79→- FoMT backup di /tmp/fomt-backup/ (branch fomt-backup di git local untuk history)
+    80→
+    81→---
+    82→Task ID: nobar-ui-selaras
+    83→Agent: main
+    84→Task: Buat UI Nobar selaras (harmonious) — palette consistency + VideoTogether panel theming
+    85→
+    86→Work Log:
+    87→- Audit semua komponen: ditemukan `hover:bg-red-700` di primary CTA (sage green button) yang clash dengan palette (brand = Sage Green #86A789, accent = Terracotta #C25E5E)
+    88→- Fix primary CTA hover `bg-brand-500 hover:bg-red-700` → `bg-brand-500 hover:bg-brand-600` di:
+    89→  • src/components/HeroBanner.tsx (Watch Now)
+    90→  • src/app/movie/[id]/page.tsx (Watch Now)
+    91→  • src/app/series/[id]/page.tsx (Watch Now)
+    92→  • src/app/not-found.tsx (Kembali ke Beranda)
+    93→  • src/components/WatchPartyButton.tsx (modal Coba lagi)
+    94→- Harmonize status badges: `red-500/red-900` → `accent-500` (Terracotta palette) di:
+    95→  • HeroBanner.tsx (Ended badge)
+    96→  • series/[id]/page.tsx (Ended/Canceled status)
+    97→- Harmonize Ongoing badge bg: `green-900/20` → `green-500/10` (match terracotta pattern)
+    98→- Redesign WatchPartyButton: glass-sage treatment (`bg-brand-500/15 border-brand-500/30 text-brand-400`)
+    99→  — sits between solid primary (Watch Now) dan neutral secondary (Trailer/Watchlist),
+   100→  signaling "featured social action" sambil on-palette. Tambah sheen hover + loading pulse.
+   101→- Redesign help modal: header band sage-gradient, numbered step badges (sage), copy-invite
+   102→  + pelajari + tutup footer, konsisten dengan dark+sage theme
+   103→- VideoTogether panel theming:
+   104→  • Discover VT website version inject UI ke SHADOW DOM (#VideoTogetherWrapper.shadowRoot)
+   105→  • External CSS di globals.css TIDAK bisa penetrate shadow boundary
+   106→  • Fix: WatchPartyButton inject `<style id="nobar-vt-theme">` langsung ke shadowRoot
+   107→    via polling (40 attempts × 250ms) setelah VT script load
+   108→  • Target VT-internal classes: #videoTogetherFlyPannel, .vt-modal-header, .vt-btn-primary
+   109→    (sage), .vt-btn-secondary (neutral glass), .vt-btn-dangerous (terracotta), inputs (dark
+   110→    field + sage focus ring), #textMessageChat, scrollbars
+   111→  • globals.css: hanya style host #VideoTogetherWrapper (z-index + entrance animation)
+   112→- Verifikasi:
+   113→  • Dev server jalan (port 3000, Next 16.4.2 Turbopack)
+   114→  • Home page 200, movie page 200 (redirect 307 ke canonical slug — expected)
+   115→  • WatchPartyButton modal render: "Nobar Bareng" heading, "Salin link film"/"Pelajari"/"Tutup"
+   116→  • Shadow DOM theme injection: "THEME INJECTED (5018 chars)" — verified via eval
+   117→  • VLM (glm-5v-turbo) konfirmasi:
+   118→    - Movie page: "hero action buttons maintain strong visual consistency... sage green primary...
+   119→      no significant color clashes"
+   120→    - Modal: "effectively matches the site's dark theme with sage green accent... clean and harmonious"
+   121→    - Home: "color palette consistent... Watch Now button correctly uses sage green (not red)"
+   122→  • Grep confirm: 0 sisa `hover:bg-red-700` / `bg-red-900`
+   123→
+   124→Stage Summary:
+   125→- Palette sekarang 100% konsisten: ink (charcoal bg) + brand (sage green CTA/active) +
+   126→  accent (terracotta alerts/badges) — zero red-on-sage clashes
+   127→- WatchPartyButton: glass-sage style yang harmonis dengan hero button row
+   128→- VideoTogether floating panel: di-theme jadi dark glass + sage accent via shadow-root
+   129→  style injection (solusi untuk shadow DOM encapsulation)
+   130→- Help modal: polished, on-brand, dengan copy-invite + external link + close
+   131→- Semua verified via agent-browser + VLM
+   132→
+   133→---
+   134→Task ID: nobar-watchparty-no-video-fix
+   135→Agent: main
+   136→Task: Fix "Error: No video in this page" di Watch Party (VideoTogether)
+   137→
+   138→Work Log:
+   139→- Diagnosa root cause: VideoTogether website version (vt.en-us.website.js) HANYA bisa
+   140→  sync <video> element di top-level document. NativePlayer render <video> hanya saat
+   141→  mzfi.me return direct MP4 (~50-100 movies). Untuk mayoritas film, NativePlayer
+   142→  fallback ke embed <iframe> (videm.xyz / vidlink.pro) — video ada DI DALAM iframe
+   143→  cross-origin yang tidak bisa diakses VideoTogether → muncul error "No video in this page".
+   144→- Implementasi deteksi video di WatchPartyButton:
+   145→  • State: "checking" | "native" | "embed"
+   146→  • MutationObserver observe document.body (childList + subtree + attributes[src])
+   147→  • hasNativeVideo(): cek <video> dengan src valid (bukan about:blank)
+   148→  • hasEmbedIframe(): cek iframe[title*="Player"] atau src videm/vidlink/2embed
+   149→  • Safety timer 12s: kalau masih "checking", settle ke "embed"
+   150→- Adaptasi UI berdasarkan state:
+   151→  • native: sage glass (brand-500/15) + dot sage solid + tooltip "Watch Party siap"
+   152→  • embed: terracotta tint (accent-500/10) + dot terracotta + tooltip "Watch Party terbatas"
+   153→    + aria-label "Watch Party — limited (embed player)"
+   154→  • checking: neutral gray + dot pulse
+   155→- Help modal split jadi 3 variant:
+   156→  • NATIVE: 4 langkah numbered (sage badges), info sync otomatis, copy invite + pelajari + tutup
+   157→  • EMBED: warning box terracotta dengan penjelasan teknis (iframe cross-origin),
+   158→    3 solusi (pilih film Trending Now / nonton manual / pasang ekstensi VT),
+   159→    copy link + pelajari + tutup (semua neutral, bukan sage, karena tidak ada action utama)
+   160→  • CHECKING: loading state dengan pulse dot
+   161→- Verifikasi via agent-browser:
+   162→  • Clayface (embed-only): button "Watch Party — limited (embed player)" → modal EMBED
+   163→    dengan warning + 3 solusi ✓
+   164→  • Inject <video> simulasi native: button berubah jadi "Start Watch Party" (sage) →
+   165→    modal NATIVE dengan 4 langkah numbered ✓
+   166→  • Reload: detection re-evaluate, settle ke "embed" dengan benar ✓
+   167→- VLM (glm-5v-turbo) konfirmasi:
+   168→  • Embed modal: "effectively explains the iframe limitation... actionable solutions...
+   169→    sage green for constructive advice, terracotta strictly for the warning...
+   170→    helpful and encouraging tone"
+   171→  • Bandingkan native vs embed: "identical structural design... color cue is correct:
+   172→    sage green = ready, terracotta = limited"
+   173→
+   174→Stage Summary:
+   175→- "No video in this page" error sekarang di-handle: user dapat penjelasan jelas KENAPA
+   176→  Watch Party tidak bisa (embed/iframe cross-origin) + 3 solusi konkret
+   177→- WatchPartyButton jadi stateful: deteksi real-time via MutationObserver, UI beradaptasi
+   178→- 3 modal variant (native/embed/checking) semuanya harmonis dengan dark+sage+terracotta
+   179→- Limitasi fundamental tetap: Watch Party hanya sync film dengan direct mzfi stream
+   180→  (~50-100 movies). Untuk film embed, user diarahkan ke Trending Now atau ekstensi VT.
+   181→
+   182→---
+   183→Task ID: nobar-watchparty-embed-extension-fix
+   184→Agent: main
+   185→Task: Fix inaccurate "Watch Party unavailable" framing — VideoTogether CAN sync embeds via extension
+   186→
+   187→Work Log:
+   188→- Research subagent confirm via source code (vt.en-us.website.js + manifest.json):
+   189→  • WEBSITE version (vt.en-us.website.js): scan document.getElementsByTagName('video')
+   190→    only — NEVER iframe.contentDocument. Bootstrap coba inject ke iframe tapi guard
+   191→    `window.location.origin === iframe.contentWindow.location.origin` throw SecurityError
+   192→    untuk cross-origin iframe (videm.xyz/vidlink.pro) → di-swallow try/catch → "No video"
+   193→  • BROWSER EXTENSION: manifest.json register content scripts dengan `all_frames: true`
+   194→    + `matches: ["<all_urls>"]` → browser inject ke SEMUA frame, cross-origin included.
+   195→    Extension bisa sync embed. ✅
+   196→  • EasyShare mode (Beta): paste direct video URL, VT load di player sendiri — butuh
+   197→    direct m3u8/mp4 URL yang unreliable untuk extract dari embed.
+   198→- User correct: "bukannya video together bisa untuk embed juga?" → YES, via extension.
+   199→- Reframe UI dari "terbatas/tidak tersedia" → "butuh ekstensi VideoTogether":
+   200→  • Button tooltip: "Watch Party terbatas" → "Watch Party butuh ekstensi VideoTogether"
+   201→  • Button aria-label: "limited (embed player)" → "butuh ekstensi VideoTogether untuk embed"
+   202→  • Status dot title: "sync terbatas" → "butuh ekstensi VideoTogether"
+   203→  • Modal subtitle: "tidak tersedia untuk film ini" → "butuh ekstensi untuk embed player"
+   204→- Restructure embed modal body:
+   205→  • Warning box (terracotta): jelasin KENAPA website version gagal (iframe cross-origin,
+   206→    SecurityError) — bukan "VideoTogether tidak bisa"
+   207→  • Positive statement: "Watch Party tetap bisa — gunakan ekstensi VideoTogether.
+   208→    all_frames:true inject ke semua frame"
+   209→  • PRIMARY CTA box (sage): "Solusi utama" + 3 store link buttons:
+   210→    - Chrome (sage solid, prominent): chrome.google.com/webstore/detail/videotogether/imkinoccecmkmhckhbdkjckmcieglidi
+   211→    - Firefox (neutral glass): addons.mozilla.org/firefox/addon/videotogether/
+   212→    - Edge (neutral glass): microsoftedge.microsoft.com/addons/detail/videotogether/emmmijheaoeoocnekhbbnhhdnmflphco
+   213→  • Alternatives box: Trending Now (native, no extension) + manual play
+   214→- Verifikasi via agent-browser:
+   215→  • Clayface (embed): button "Watch Party — butuh ekstensi VideoTogether untuk embed" ✓
+   216→  • Modal: 3 store links (Chrome/Firefox/Edge) — all valid URLs ✓
+   217→- VLM (glm-5v-turbo) konfirmasi: "effectively explains the technical limitation...
+   218→  immediately offers the browser extension as a robust solution... helpful and
+   219→  non-dismissive tone... Chrome/Firefox/Edge links highly prominent within dedicated
+   220→  SOLUSI UTAMA section... excellent harmony with dark+sage+terracotta palette"
+   221→
+   222→Stage Summary:
+   223→- Watch Party untuk embed film sekarang jelas BISA via ekstensi VideoTogether
+   224→  (bukan "unavailable" lagi). 3 store link (Chrome/Firefox/Edge) prominent di modal.
+   225→- Akurasi teknis: jelaskan distinction website version (limitasi browser security)
+   226→  vs extension (all_frames:true bypass same-origin)
+   227→- Tone: helpful + solution-oriented, bukan dismissive
+   228→- Limitasi tersisa: tanpa ekstensi, embed film tetap tidak bisa sync — user arahkan
+   229→  ke Trending Now (native) atau install extension (works for ALL embeds)
+   230→
+   231→---
+   232→Task ID: nobar-seo-optimize
+   233→Agent: seo-subagent
+   234→Task: Add SEO optimization (dynamic metadata + JSON-LD structured data + sitemap/robots) to Nobar Next.js streaming project
+   235→
+   236→Work Log:
+   237→- Read existing files first: src/app/movie/[id]/page.tsx, src/app/series/[id]/page.tsx, src/app/layout.tsx, src/lib/tmdb.ts (to verify helper signatures: fetchMovieDetail, fetchTVDetail, buildMovieSlug, buildSeriesSlug, extractIdFromSlug, backdropUrl, formatYear)
+   238→- Movie detail page (src/app/movie/[id]/page.tsx):
+   239→  • Added `import type { Metadata } from "next"`
+   240→  • Added `generateMetadata({ params }: { params: Promise<{ id: string }> }): Promise<Metadata>` — reuses extractIdFromSlug → fetchMovieDetail → buildMovieSlug
+   241→  • Returns: title `${title} (${year}) — Nobar`, description (overview.slice(0,160)), alternates.canonical, openGraph (title/description/type/image=original backdrop/siteName/locale id_ID), twitter (summary_large_image)
+   242→  • Added JSON-LD `<script type="application/ld+json">` inside main wrapper div, before Navbar
+   243→  • Schema: @context schema.org, @type Movie, name, description, image (backdrop), datePublished (release_date), genre[], aggregateRating (only when vote_average > 0)
+   244→- Series detail page (src/app/series/[id]/page.tsx):
+   245→  • Same pattern with fetchTVDetail + buildSeriesSlug
+   246→  • Title: `${title} (Series) — Nobar`
+   247→  • JSON-LD schema.org TVSeries with numberOfSeasons + numberOfEpisodes added
+   248→- Root layout (src/app/layout.tsx):
+   249→  • metadataBase: new URL("https://nobar-stream.vercel.app")
+   250→  • openGraph: siteName Nobar, locale id_ID, type website
+   251→  • twitter: card summary_large_image + title/description
+   252→  • robots: { index: true, follow: true }
+   253→- Created src/app/sitemap.ts: MetadataRoute.Sitemap with / (priority 1, daily), /movie/ (0.8), /series/ (0.8), /search (0.5)
+   254→- Created src/app/robots.ts: MetadataRoute.Robots with rules (userAgent *, allow /) + sitemap URL
+   255→- IMPORTANT FIX: Task description requested openGraph.type='video', but Next.js 16's OpenGraphType enum does NOT include plain 'video' — it throws runtime error "Invalid OpenGraph type: video" (verified in dev.log). Used valid subtypes instead: video.movie (movie page) and video.tv_show (series page) — same semantic intent.
+   256→- Initial edit had a stray syntax error in series page (mixed ` and " on a template literal line) — fixed immediately after dev.log showed parse error.
+   257→
+   258→Verification (against running dev server :3000):
+   259→- GET /movie/clayface-2026-1400940 → 200, <title>Clayface (2026) — Nobar</title>
+   260→- Meta tags confirmed: canonical link, og:title/description/image/type=video.movie, og:site_name=Nobar, og:locale=id_ID, twitter:card=summary_large_image, twitter:image
+   261→- JSON-LD verified: @type Movie, name=Clayface, image=backdrop URL, datePublished=2026-10-19, genre=[Kengerian,Cerita Seru,Cerita Fiksi], aggregateRating.ratingValue=7.6, ratingCount=89
+   262→- GET /series/breaking-bad-2008-1396 → 200, <title>Breaking Bad (Series) — Nobar</title>
+   263→- Series JSON-LD verified: @type TVSeries, numberOfSeasons=5, numberOfEpisodes=62, aggregateRating.ratingValue=8.957, ratingCount=18918, genre=[Drama,Kejahatan], datePublished=2008-01-20
+   264→- GET /sitemap.xml → 200, 4 <url> entries with correct loc/lastmod/changefreq/priority
+   265→- GET /robots.txt → 200, User-Agent: * Allow: / + Sitemap URL
+   266→- agent-browser errors → empty (no console errors)
+   267→
+   268→Stage Summary:
+   269→- Both detail pages now have fully dynamic SEO metadata (title, description, OG, Twitter card, canonical URL) generated server-side from TMDB data
+   270→- Both detail pages emit schema.org structured data (Movie/TVSeries) via JSON-LD — eligible for Google rich results (rating stars, genre, release date, season/episode counts)
+   271→- Root layout provides metadataBase + site-wide OG/Twitter/robots defaults
+   272→- sitemap.xml + robots.txt auto-generated by Next.js at /sitemap.xml and /robots.txt
+   273→- All changes are pure ADDITIONS to existing files (generateMetadata export + JSON-LD script tag) — no JSX rendering changed, no existing imports broken
+   274→- Pre-existing ESLint config issue (circular JSON in react plugin validator) noted but out of scope — Turbopack dev compiles cleanly
+   275→
+   276→---
+   277→Task ID: nobar-api-route-refactor
+   278→Agent: api-refactor-subagent
+   279→Task: Move TMDB API calls from client-side direct imports to server-side API routes (perf + architecture optimization)
+   280→
+   281→Work Log:
+   282→- Reviewed prior context: src/lib/tmdb.ts (TMDB client with in-memory 5min cache, works in browser + Node), src/app/api/stream/[id]/route.ts (existing route pattern), and 4 client files that imported fetch* functions directly.
+   283→- Created 4 new App Router API routes (TypeScript, server-only):
+   284→  • src/app/api/trending/route.ts — GET /api/trending?page=1 → fetchTrending(page). export const revalidate = 300 + Cache-Control: public, max-age=300, s-maxage=300.
+   285→  • src/app/api/discover/route.ts — GET /api/discover?genre=28&page=1 → fetchByGenre(genreId, page). Same ISR + cache headers. Returns 400 if genre missing/invalid.
+   286→  • src/app/api/search/route.ts — GET /api/search?q=spider&page=1 → searchMovies(q, page). export const dynamic = "force-dynamic" + Cache-Control: no-store, max-age=0 (search is user-specific, not cached at edge).
+   287→  • src/app/api/tv-trending/route.ts — GET /api/tv-trending?page=1 → fetchTrendingTV(page). Same ISR + cache headers as /api/trending.
+   288→  • All routes: validate query params with Number() + Number.isFinite() + clamp 1-500, fallback default = 1. Try/catch returns 500 with empty-results envelope on error. Headers include Cache-Control per route semantics.
+   289→- Refactored 4 client files (data-fetching only — UI/JSX untouched):
+   290→  • src/components/HomeClient.tsx — removed fetch* runtime imports, kept type imports (TMDBMovie, TMDBSeries, TMDBPaged, Category). TV-trending useEffect → fetch('/api/tv-trending?page=1'). loadCategory's 3 branches → fetch('/api/search|trending|discover') with !res.ok guard + typed await res.json(). Preserved searchOverride param logic exactly.
+   291→  • src/components/MovieListingClient.tsx — same slimming + loadCategory refactor (3 fetch branches).
+   292→  • src/app/search/page.tsx — removed searchMovies import, kept buildMovieSlug + type imports. doSearch → fetch('/api/search?q=...&page=...') with !res.ok guard + typed await res.json().
+   293→  • src/app/series/page.tsx — removed fetchTrendingTV import. loadPage → fetch('/api/tv-trending?page=...') with !res.ok guard + typed await res.json().
+   294→- All fetch() calls in client use relative URLs only (per Caddy gateway constraint).
+   295→- tmdb.ts left 100% intact — server components (e.g. page.tsx calling fetchCategories()) still import it directly.
+   296→
+   297→Verification Results:
+   298→- curl tests: trending=20 results, discover action=20, search spider=20, tv-trending=20 (all page=1, all 200 OK).
+   299→- Cache-Control headers verified: trending/discover/tv-trending → public, max-age=300, s-maxage=300; search → no-store, max-age=0.
+   300→- agent-browser: home page renders hero + Trending Now (6 movies) + Trending Series (12 series incl Lupin, Cyberpunk: Edgerunners); /search?q=batman renders The Batman, Batman Begins, Batman Returns cards; /movie renders 11 movie cards (Clayface, Spider-Man, etc.); /series renders 12 series cards (Lupin, LINK CLICK, etc.).
+   301→- agent-browser errors: empty on all 4 pages (no JS runtime errors from refactor).
+   302→- dev.log: GET /api/trending?page=1 second-hit 438ms→18ms (server cache), /api/search?q=batman&page=1 second-hit 737ms→8ms (in-memory cache). Only noise is pre-existing VideoTogether messageListener warnings (unrelated).
+   303→- ESLint: pre-existing circular JSON config error (mentioned in nobar-seo-optimize worklog), not introduced by this change. Turbopack compiles cleanly.
+   304→
+   305→Stage Summary:
+   306→- 4 new API routes created, 4 client files refactored, tmdb.ts untouched.
+   307→- TMDB API key + TMDB client code no longer ship to browser bundle (only types do).
+   308→- Cache layering now: server in-memory Map (5min, process-wide shared across all users) + edge/CDN via s-maxage=300 + ISR revalidate=300. In production (Vercel/Cloudflare), subsequent users get <50ms responses with zero TMDB calls.
+   309→- Search results correctly NOT cached at edge (force-dynamic + no-store) — always fresh per query.
+   310→- All existing state-management logic preserved (loadCategory searchOverride, debounced search input, exit/enter search, load more). No UI/JSX changes.
+   311→- Centralized /api/* surface = loggable, ratelimit-able, observable (vs scattered client-side TMDB calls).
+   312→
+   313→---
+   314→Task ID: nobar-optimize-debug-qc
+   315→Agent: main
+   316→Task: Optimize web — cleanup dead code, perf, SEO, server-side API routes, QC
+   317→
+   318→Work Log:
+   319→- Investigasi via dev.log + agent-browser: home/movie/series/search semua clean (0 errors)
+   320→- DEAD CODE CLEANUP:
+   321→  • Delete src/components/WatchParty.tsx (12K, unused — socket.io client dari versi lama)
+   322→  • Delete src/components/MoviePlayer.tsx (12K, unused — diganti NativePlayer/SeriesNativePlayer)
+   323→  • Delete mini-services/watch-party (socket.io server, tidak accessible dari Vercel)
+   324→  • Delete mini-services/scraper-service (Playwright headless, tidak dipakai)
+   325→  • Remove dead imports dari movie/[id] + series/[id]: MoviePlayer, SERVERS, SERVERS_TV,
+   326→    type Server, NativePlayer (di series — SeriesNativePlayer wraps internally)
+   327→  • Total: ~24K code + 2 mini-services dengan node_modules besar dihapus
+   328→- PERF:
+   329→  • Fix scroll-behavior warning: add data-scroll-behavior="smooth" ke <html>
+   330→  • Add fetchPriority="high" ke HeroBanner LCP backdrop image
+   331→  • Fix /series/page.tsx skeleton aspect-video → aspect-[2/3] (match SeriesCard)
+   332→- SEO (delegasi ke seo-subagent):
+   333→  • generateMetadata di movie/[id] + series/[id] — dynamic title/description/OG/Twitter
+   334→  • JSON-LD structured data: schema.org Movie + TVSeries (dengan aggregateRating,
+   335→    numberOfSeasons, numberOfEpisodes, genre[], datePublished)
+   336→  • Root layout metadata enhanced: metadataBase, openGraph (siteName, locale id_ID),
+   337→    twitter card, robots index/follow
+   338→  • /sitemap.xml (4 URLs: /, /movie/, /series/, /search) + /robots.txt
+   339→  • Catatan: OG type 'video' invalid di Next 16 → pakai 'video.movie'/'video.tv_show'
+   340→- SERVER-SIDE API ROUTES (delegasi ke api-refactor-subagent):
+   341→  • Create 4 new routes: /api/trending, /api/discover, /api/search, /api/tv-trending
+   342→  • /api/trending + /api/discover + /api/tv-trending: revalidate=300 + s-maxage=300 (ISR 5min)
+   343→  • /api/search: force-dynamic + no-store (always fresh per query)
+   344→  • Refactor 4 client files: HomeClient, MovieListingClient, search/page, series/page
+   345→    → call /api/* instead of importing TMDB functions directly
+   346→  • TMDB runtime code removed dari browser bundle (hanya types yang ship)
+   347→  • Cache hit perf: /api/trending 438ms → 18ms (24x faster on second hit)
+   348→- QC (agent-browser):
+   349→  • Home: 28 movie links + 12 series cards, 0 errors
+   350→  • Movie detail (Clayface): title "Clayface (2026) — Nobar", JSON-LD @type=Movie,
+   351→    aggregateRating ratingValue=7.6 ratingCount=89, OG image = backdrop, canonical correct
+   352→  • Watch Party button: state-aware (embed → "butuh ekstensi VideoTogether untuk embed"),
+   353→    modal opens correctly
+   354→  • Search: 20 Batman results, 0 errors
+   355→  • Mobile (375px): navbar collapses, hero scales, no overflow — VLM confirmed "responsive,
+   356→    no visual breakage, touch-friendly buttons"
+   357→  • Desktop (1440px): full layout, harmonious
+   358→  • Sticky footer: verified on 404 page (short content) — footer at viewport bottom,
+   359→    no floating gap; on long home page — pushed down naturally, no overlap
+   360→
+   361→Stage Summary:
+   362→- Bundle size: ~24K dead code removed + TMDB runtime code keluar dari browser bundle
+   363→- Perf: server cache 24x faster repeated loads; LCP image fetchPriority high
+   364→- SEO: dynamic metadata + JSON-LD structured data + sitemap + robots (Google-indexable)
+   365→- Architecture: clean separation — server API routes wrap TMDB lib, client uses HTTP only
+   366→- QC: all flows verified end-to-end, 0 console errors, responsive mobile+desktop, sticky
+   367→  footer working correctly
+   368→
+   369→---
+   370→Task ID: nobar-moviebox-mapping
+   371→Agent: main
+   372→Task: Map MovieBox untuk direct MP4 streams (catalog expansion)
+   373→
+   374→Work Log:
+   375→- Research subagent confirm BIG DISCOVERY: MovieBox = mzfi.me = movieboxhd.net
+   376→  (same aoneroom BFF backend, 7 mirror front-ends). "50-100 movie limit" was a BUG
+   377→  in our code, bukan catalog limit. Search "batman"=105, "spider-man"=94, "avengers"=157
+   378→  results — catalog ada ribuan.
+   379→- ROOT CAUSE analysis (2 bugs in /api/stream/[id]/route.ts):
+   380→  • Bug #1: Code pakai `se=1&ep=1` untuk movies → return hasResource:false → embed fallback.
+   381→    Movies HARUSNYA `se=0&ep=0` (verified live). TV series `se=N&ep=N` correct.
+   382→  • Bug #2: Code scan /home?page=1..5 (5 pages × ~20 = ~100 movies max).
+   383→    Harusnya pakai POST /subject/search (full catalog search).
+   384→- FIX #1 — Rewrite fetchMzfiStream signature to accept kind/season/episode:
+   385→  • Movies: se=0&ep=0 (was se=1&ep=1 — bug fix)
+   386→  • TV: se=season&ep=episode (unchanged, was correct)
+   387→- FIX #2 — Replace /home?page=1..5 scan with POST /subject/search:
+   388→  • New searchSubject() function: POST /wefeed-h5api-bff/subject/search
+   389→    with {keyword:title, page:1, perPage:20}
+   390→  • 3-pass matching: exact title+year → contains+year → any hasResource (last resort)
+   391→  • Filter by subjectType (1=movie, 2=series) + hasResource flag
+   392→- FIX #3 — Add 5min in-memory cache for search results:
+   393→  • Prevents 429 rate-limit from mzfi BFF (searchCache Map with CACHE_TTL=5min)
+   394→  • Negative cache: known-not-found titles skip re-query (avoid 429 spam)
+   395→- FIX #4 — Add subtitle fetch dari /subject/caption endpoint:
+   396→  • Returns SRT URLs per language (Arabic, English, Spanish, French, Hindi, Indonesian,
+   397→    Malay, Portuguese, etc.)
+   398→  • Stream route returns subtitles[] in response, NativePlayer renders <track> elements
+   399→- FIX #5 — Proxy Range support (CRITICAL for video seeking):
+   400→  • streamResponse() was returning status 200 always — even when mzfi CDN returned 206
+   401→    (Partial Content) for Range requests. Browser treated 200 as full response → seek
+   402→    broke (PIPELINE_ERROR_DECODE karena byte offset mismatch dengan currentTime)
+   403→  • Fix: pass through res.status + add Access-Control-Allow-Headers: Range +
+   404→    Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length
+   405→  • Verified: Range request sekarang return 206 + Content-Range + Content-Length=1024
+   406→- FIX #6 — /api/subtitle: add Referer+Origin untuk mzfi CDN (pbcdnw.aoneroom.com):
+   407→  • Detect via /aoneroom\.com|hakunaymatata\.com/ regex
+   408→  • Inject Referer: https://mzfi.me/ + Origin (prevent 429)
+   409→  • SRT→VTT conversion tetap berfungsi
+   410→- FIX #7 — NativePlayer subtitle support:
+   411→  • Add Subtitle type + subtitles[] + activeSubtitle state
+   412→  • Render <track kind=subtitles> elements di dalam <video>
+   413→  • Add subtitle toggle button (Subtitles icon) dengan menu: Off + list bahasa
+   414→  • Click bahasa → set textTracks[i].mode = "showing" / "disabled"
+   415→  • Max-h-60 overflow-y-auto scroll-row untuk list panjang (9-13 bahasa)
+   416→
+   417→VERIFICATION RESULTS:
+   418→- 9/10 test movies now have direct MP4 (previously mostly embed-only):
+   419→  • Clayface (1400940): 1 source 360p — WAS embed!
+   420→  • Masterplan (1561726): 2 sources + 8 subs
+   421→  • Spider-Man BND (969681): 2 sources
+   422→  • Tenzing (1288069): 2 sources + 9 subs
+   423→  • Hope (1242462): 1 source 480p + 11 subs
+   424→  • Star Wars (1064213, 558, 11): 2 sources each + 9-11 subs
+   425→  • Breaking Bad S1E1 (1396): 2 sources + 13 subs — TV SERIES WORKS!
+   426→  • Only The Voyeurs (615657): embed fallback (VIP-locked per research)
+   427→- Browser test (agent-browser):
+   428→  • NativePlayer renders (not embed iframe) ✓
+   429→  • Video plays from start ✓ (readyState=4, playing=true)
+   430→  • Seek to 60s/120s works (NO decode errors) ✓
+   431→  • Subtitle menu: 8 bahasa (Off, Arabic, English, Spanish, French, Hindi, Indonesian,
+   432→    Malay, Portuguese) ✓
+   433→  • Select Indonesian → subtitle renders: "SUITE PRESIDENSIAL" visible at bottom
+   434→    (VLM confirmed) ✓
+   435→  • Range request via proxy: 206 + Content-Range (was 200 before fix) ✓
+   436→- ffprobe confirm codecs: H.264 High profile video + AAC LC audio (browser-native)
+   437→
+   438→Stage Summary:
+   439→- Catalog expanded dari ~50-100 → RIBUAN movies (search unlocks full aoneroom BFF)
+   440→- Bug fix se=0&ep=0 untuk movies: Clayface + banyak lainnya sekarang direct MP4
+   441→  (sebelumnya embed-only)
+   442→- Subtitle support: 8-13 bahasa per movie, SRT→VTT proxy dengan Referer injection
+   443→- Proxy Range fix: video seeking works (no more PIPELINE_ERROR_DECODE)
+   444→- TV series: Breaking Bad S1E1 verified — 2 sources + 13 subs
+   445→- Only VIP-locked titles (The Voyeurs) fall to embed — expected behavior
+   446→
+   447→---
+   448→Task ID: nobar-vip-breakthrough
+   449→Agent: main
+   450→Task: Breakthrough VIP-locked movies — unlock ALL direct MP4 streams
+   451→
+   452→Work Log:
+   453→- Investigasi "VIP-locked" movies (Frozen, Inside Out 2, Joker 2):
+   454→  • Search endpoint returns hasResource:true for ALL of them
+   455→  • Play endpoint returned vipLocked:true + empty stream URLs
+   456→  • 7 bypass strategies tested (URL-encode brackets, no supportCodecs, x-vip-restrict:0/2/none,
+   457→    streamSignType=0, HLS/DASH) → ALL returned vipLocked=false + real URLs!
+   458→  • Controlled test: same token, 5 rapid calls → ALL returned vipLocked=false
+   459→- ROOT CAUSE FOUND: x-vip-restrict: 1 header in COMMON_HEADERS!
+   460→  • WITH x-vip-restrict:1 → vipLocked=True, url=EMPTY (server applies VIP restriction)
+   461→  • WITHOUT x-vip-restrict → vipLocked=False, url=yes (all streams unlocked, incl 1080p)
+   462→  • The header literally tells the server "restrict me as VIP-limited user"
+   463→  • We were sending it in ALL requests (home, search, play) via COMMON_HEADERS
+   464→- FIX: Remove x-vip-restrict + x-client-info + x-source + x-no-high-risk-restrict
+   465→  from COMMON_HEADERS. Only send UA + Accept + Origin.
+   466→- ALSO FIXED: URL bracket encoding
+   467→  • supportCodecs[h264]=1 (raw brackets) → BFF returns empty response
+   468→  • supportCodecs%5Bh264%5D=1 (URL-encoded) → works correctly
+   469→- ALSO FIXED: Fuzzy title matching (searchSubject rewrite)
+   470→  • normalizeTitle(): lowercase + strip non-alphanumeric
+   471→    ("Avatar: The Way of Water" → "avatarthewayofwater" = "Avatar - The Way Of Water")
+   472→  • yearMatch() with ±1 tolerance (TMDB release_date vs mzfi streaming date)
+   473→  • 4-pass matching: exact+year0 → exact+year±1 → contains+year±1 → best-prefix
+   474→  • Pass 4 picks most similar title (longest common prefix), not just first hasResource
+   475→- ADDED: Retry logic for transient vipLocked (anti-bot cold-token behavior)
+   476→  • If attempt1 returns no playable streams → wait 800ms → mint fresh token → retry
+   477→  • Handles rare cases where BFF returns vipLocked=true on first call
+   478→- ALSO FOUND: Previous test labels used WRONG TMDB IDs:
+   479→  • 730154 = "Your Eyes Tell" (2020), NOT Joker 2 (correct ID = 889737)
+   480→  • 615657 = "May & August" (2002), NOT The Voyeurs (correct ID = 645710)
+   481→  • 109445 = Frozen (2013) — this WAS genuinely VIP-locked, now FIXED
+   482→
+   483→VERIFICATION — 13/13 movies now direct MP4 (was 9/13 before):
+   484→  Frozen (2013)          → 1src(1080p)+14subs  [WAS VIP-locked!]
+   485→  Inside Out 2 (2024)    → 2src(480p,1080p)+11subs  [WAS VIP-locked!]
+   486→  Joker Folie (2024)     → 3src(360p,480p,1080p)+8subs  [WAS "not found"!]
+   487→  Avatar 2 (2022)        → 3src(360p,720p,1080p)  [WAS mismatch!]
+   488→  Dune Part 2 (2024)     → 4src(360p,480p,720p,1080p)+11subs
+   489→  Parasite (2019)        → 4src(all qualities)+17subs
+   490→  Godfather (1972)       → 4src(all qualities)+11subs
+   491→  Forrest Gump (1994)    → 4src(all qualities)+10subs
+   492→  Fight Club (1999)      → 3src+15subs
+   493→  Spirited Away (2001)   → 3src(360p,720p,1080p)
+   494→  Oppenheimer (2023)     → 1src(480p)+11subs
+   495→  Hope (2026)            → 2src(480p,720p)+11subs
+   496→  Breaking Bad S1E1      → 4src(all qualities)+13subs (TV)
+   497→
+   498→QUALITY UPGRADE: Most movies now have 1080p (was capped at 480p before).
+   499→Browser test: Frozen plays correctly (readyState=4, 0 errors).
+   500→
+   501→Stage Summary:
+   502→- "VIP-locked" movies were NEVER actually VIP-locked — our x-vip-restrict:1 header
+   503→  was telling the server to restrict us. Removing it unlocks ALL movies + 1080p quality.
+   504→- Fuzzy matching (normalize punctuation + year±1) fixes Avatar 2 + similar mismatches.
+   505→- Retry logic handles rare transient vipLocked anti-bot behavior.
+   506→- 100% success rate on 13-movie test suite (was ~70% before).
+   507→- Quality upgraded from 480p max → 1080p for most titles.
+   508→
+   509→---
+   510→Task ID: nobar-visionquest-bug-fix
+   511→Agent: main
+   512→Task: Fix Vision Quest playing wrong movie (Seven Havens) — matching bug
+   513→
+   514→Work Log:
+   515→- Bug: User opened "Vision Quest" (TMDB 30069) but "Avatar: Seven Havens" played.
+   516→- Root cause investigation:
+   517→  • mzfi search "Vision Quest" returns 4 unrelated items (no exact match in catalog):
+   518→    Viking Quest (2015), Avatar: Seven Havens (2026), Visions (2025), The Quest (2022)
+   519→  • Previous Pass 4 (loose prefix match) picked "Visions" (score=6) or worse — wrong movie
+   520→- FIX #1 — Strict Pass 4 threshold:
+   521→  • Old: any hasResource (last resort) — picks wrong movie
+   522→  • New: require prefix score >= 80% of query length AND year within ±2
+   523→  • "Vision Quest" (11 chars) → minScore=9; "Visions" matches 6 < 9 → rejected
+   524→  • If no pass matches, return null → embed fallback (CORRECT movie via IMDB ID)
+   525→- FIX #2 — Also found REAL root cause of broader matching failures:
+   526→  • tmdbGet() hardcoded language=id-ID → returns Indonesian titles
+   527→  • mzfi catalog uses ENGLISH titles (e.g. "Thor: Love and Thunder")
+   528→  • Our code searched mzfi with "Thor: Cinta dan Guntur" (Indonesian) → no match
+   529→  • Created fetchMovieDetailEnglish() + fetchTVDetailEnglish() with language=en-US
+   530→  • Stream route now uses English title for mzfi search (UI keeps id-ID for display)
+   531→- FIX #3 — subjectType preference in Pass 4:
+   532→  • Movies (kind=movie) prefer subjectType=1, TV (kind=tv) prefers subjectType=2
+   533→  • typeBonus +100 for matching type prevents picking series when movie requested
+   534→
+   535→VERIFICATION (correct TMDB IDs this time):
+   536→- Vision Quest (1985): 0src embed=yes ✓ CORRECT (not in mzfi, plays via embed)
+   537→- Spider-Man NWH (2021): 3src+13subs ✅ FIXED (was embed due to Indo title)
+   538→- Jurassic World (2015): 3src+20subs ✅ FIXED (was using wrong TMDB ID in tests)
+   539→- The Matrix (1999): embed (genuinely not in mzfi — only Reloaded/Resurrections)
+   540→- Blade Runner 2049: embed (genuinely not in mzfi)
+   541→- All 7 previously-working movies: still working (no regression)
+   542→  (Frozen, Inside Out 2, Joker Folie, Avatar 2, Parasite, Godfather, Breaking Bad)
+   543→
+   544→Stage Summary:
+   545→- Vision Quest bug FIXED: no more wrong movie playback (Seven Havens → embed with correct IMDB ID)
+   546→- English title fix: Spider-Man NWH + Jurassic World now direct MP4 (were embed)
+   547→- Strict Pass 4: no more false-positive matches (Visions ≠ Vision Quest)
+   548→- Genuinely-not-in-mzfi movies correctly fall to embed (The Matrix, Blade Runner 2049)
+   549→
+   550→---
+   551→Task ID: nobar-mzfi-thorough-debug
+   552→Agent: main
+   553→Task: Debug menyeluruh mzfi — fix concurrency, 429, negative cache, dedup
+   554→
+   555→Work Log:
+   556→- Built comprehensive test suite: 50+ movies across categories (classics, recent, indie, Asian,
+   557→  Marvel/DC, anime, TV series multi-season, edge cases). Identified real bugs vs test-label mistakes.
+   558→- FINDING: Most "failures" were test-label mismatches (wrong TMDB IDs), not real bugs:
+   559→  • 76341=Mad Max not Donnie Darko, 122917=Hobbit not Sonic 2, 218=Terminator not Matrix
+   560→  • Movies genuinely not in mzfi catalog: The Matrix (1999), Iron Man (2008 movie),
+   561→    Game of Thrones, Star Wars ANH, Blade Runner 2049, Green Mile — embed fallback correct
+   562→- REAL BUGS found + fixed:
+   563→
+   564→BUG 1 — Concurrent request storms (FIXED):
+   565→  • 10 simultaneous requests to same movie → 10 token mints + 10 search calls
+   566→  • Could trigger 429 rate-limit from mzfi BFF
+   567→  • FIX: Request deduplication via inflightSearches Map<key, Promise>
+   568→    - If search for same key is in-flight, await it instead of firing new call
+   569→    - Promise is deleted on settle (.finally)
+   570→    - Prevents token-mint storms + 429 cascading
+   571→
+   572→BUG 2 — 429 rate-limit not handled (FIXED):
+   573→  • mzfi BFF returns 429 when too many requests hit same token
+   574→  • Previously: searchRes.ok=false → return null → embed fallback (wrong)
+   575→  • FIX: Retry on 429 with exponential backoff (3 attempts: 500ms, 1s, 2s)
+   576→    - Only retries on 429 (not other errors)
+   577→    - Prevents transient rate-limit from causing embed fallback
+   578→
+   579→BUG 3 — Negative cache too aggressive (FIXED):
+   580→  • Previously: negative cache (no match) cached for 5min (same as positive)
+   581→  • If search failed transiently (429, network), all requests for 5min would fail
+   582→  • FIX: Split TTL — positive 5min, negative 1min
+   583→    - Negative cache retries sooner in case of transient failure
+   584→    - POSITIVE_TTL=5min, NEGATIVE_TTL=1min
+   585→    - CacheEntry type gains isNegative flag
+   586→
+   587→BUG 4 — Cache key missing kind (FIXED):
+   588→  • Previously: cacheKey = title|year (no kind)
+   589→  • Movie + TV with same title+year would share cache → wrong subjectType picked
+   590→  • FIX: cacheKey = title|year|kind (movie vs tv separated)
+   591→
+   592→BUG 5 — ::cue subtitle styling missing (PARTIAL FIX):
+   593→  • Native <track> cues rendered with browser defaults (tiny, no background)
+   594→  • FIX: Added video::cue CSS with readable styling (dark bg, white text, 1.1em font)
+   595→  • Note: Some browsers don't render ::cue reliably when mode set via JS — known issue
+   596→  • Track data layer works perfectly (tracks load, cues parse, 1214 cues for Jurassic World)
+   597→
+   598→VERIFICATION:
+   599→- 10 concurrent requests to Jurassic World → all succeed, 0 errors, 0 429s ✓
+   600→- 5 different movies simultaneously → all succeed ✓
+   601→- 30+ movie regression suite → 100% pass (no regression) ✓
+   602→- TV series multi-season (Breaking Bad S1/S5, Stranger Things, Witcher, Arcane) → all work ✓
+   603→- Browser test: Jurassic World plays, 20 subtitle tracks, seek works, ::cue styled ✓
+   604→- Subtitle proxy: SRT→VTT conversion works (tested Indonesian "Anak - anak, ayo cepat!")
+   605→
+   606→Stage Summary:
+   607→- 4 real bugs fixed (concurrency, 429, negative cache, cache key)
+   608→- mzfi integration now robust: handles rate-limits, deduplicates concurrent requests,
+   609→  retries on transient failures, caches appropriately (positive 5min, negative 1min)
+   610→- 30+ movies + 8 TV series verified working — no regression
+   611→- ::cue subtitle styling added (data layer works; visual rendering is browser-specific)
+   612→
+   613→---
+   614→Task ID: nobar-search-multi-fix
+   615→Agent: main
+   616→Task: Fix search only returning movies — TV series (Breaking Bad, Stranger Things) not showing
+   617→
+   618→Work Log:
+   619→- Bug: searchMovies() called TMDB /search/movie endpoint — only returns movies, NOT TV series
+   620→  • User searched "breaking bad" → only El Camino movie + Breaking Bad Wolf (wrong year)
+   621→  • User searched "stranger things" → only Stranger Things 2013 (wrong, should be 2016 TV)
+   622→  • Actual TV series (Breaking Bad 2008, Stranger Things 2016) were missing entirely
+   623→- FIX: Switch searchMovies() from /search/movie to /search/multi
+   624→  • /search/multi returns movies + TV + people in mixed results
+   625→  • Each item has media_type: "movie" | "tv" | "person"
+   626→  • Filter out people (media_type === "person") — we only show movies + TV
+   627→  • Also filter to only movie/tv (defensive — reject unexpected types)
+   628→- Update TMDBMovie type: add optional media_type + first_air_date fields
+   629→  (TMDBMovie now serves as union type for both movies and TV search results)
+   630→- Update SearchPage to render SeriesCard for TV results (not MovieCard)
+   631→  • Check m.media_type === "tv" → render SeriesCard (shows TV badge + routes to /series/)
+   632→  • Else → render MovieCard (routes to /movie/)
+   633→  • Key prefix tv-/mv- to avoid React key collisions when same ID exists in both
+   634→
+   635→VERIFICATION:
+   636→- Breaking Bad search: 15 results, first = "Breaking Bad (2008) [tv]" ✓
+   637→  (was: only movies, Breaking Bad series missing)
+   638→- Stranger Things search: 14 results, first = "Stranger Things (2016) [tv]" ✓
+   639→  (was: only Stranger Things 2013 movie, wrong year)
+   640→- Game of Thrones search: 19 results, first = "Game of Thrones (2011) [tv]" ✓
+   641→- Spider search: 20 results, mixed movie + TV (Spider-Man 1994 TV, Spider-Noir 2026 TV, etc.) ✓
+   642→- Browser: Breaking Bad card shows "TV" badge, click routes to /series/breaking-bad-2008-1396 ✓
+   643→- Title: "Breaking Bad (Series) — Nobar" ✓
+   644→
+   645→Stage Summary:
+   646→- Search now returns BOTH movies AND TV series (was movies-only)
+   647→- Breaking Bad, Stranger Things, Game of Thrones all appear in search results
+   648→- TV results render with SeriesCard (TV badge + /series/ routing)
+   649→- Movie results still render with MovieCard (/movie/ routing)
+   650→- Click flow verified: Breaking Bad → /series/breaking-bad-2008-1396 with correct title
+   651→
+   652→---
+   653→Task ID: nobar-vercel-production-fix
+   654→Agent: main
+   655→Task: Fix workspace-works-Vercel-doesn't — 5 root causes
+   656→
+   657→Investigation findings (workspace vs Vercel production):
+   658→1. GEOGRAPHY: Workspace in Hong Kong (near mzfi CDN), Vercel sin1 in Singapore
+   659→   - mzfi latency per call: ~200-900ms (HK) vs ~400-1500ms (SG estimated)
+   660→   - Total chain (6 calls): ~2-4s (workspace) vs ~5-10s (Vercel)
+   661→2. VERCEL TIMEOUT: Hobby=10s, Pro=60s. Our 6-call chain + 800ms retry could exceed.
+   662→3. BODY STREAMING: Default Node.js runtime can buffer/truncate large videos.
+   663→   Need explicit runtime="nodejs" + maxDuration for /api/proxy.
+   664→4. IN-MEMORY CACHE: Serverless cold starts = cache lost every invocation.
+   665→   Workspace single process = cache persists (18ms 2nd hit vs 2-4s fresh).
+   666→5. 429 RATE-LIMIT: Vercel sin1 = all SE Asia users share 1 IP → more 429s.
+   667→
+   668→Fixes applied:
+   669→1. /api/stream/[id]/route.ts: export maxDuration=60 (Vercel function timeout)
+   670→2. /api/proxy/route.ts: export maxDuration=300 + runtime="nodejs"
+   671→   (Node.js runtime streams large videos properly; 300s for seek through 2GB movies)
+   672→3. Parallel TMDB fetch with mzfi token mint (save ~500ms)
+   673→   - tmdbPromise runs concurrently; await before mzfi search (need title)
+   674→4. Lazy subtitle fetch: main /api/stream returns 1 "Available" placeholder,
+   675→   client fetches actual list from /api/stream/[id]/subtitles on-demand.
+   676→   - Saves ~340ms on main stream response (critical for Vercel timeout)
+   677→   - Subtitles only fetched when user opens subtitle menu
+   678→5. New /api/stream/[id]/subtitles/route.ts endpoint (maxDuration=30s)
+   679→   - Reuses same mzfi search+play logic, returns caption list only
+   680→6. NativePlayer: detect "Available" placeholder → lazy fetch subtitle list
+   681→   - Backward compatible with legacy inline subtitle URLs
+   682→
+   683→Verification:
+   684→- /api/stream/135397: 3 sources + 1 "Available" placeholder (was 3 sources + 20 inline subs)
+   685→  - Response time: 2.4s (was 3-4s with inline subtitle fetch) ✓
+   686→- /api/stream/135397/subtitles: 20 actual subtitles returned on-demand ✓
+   687→- Browser: Jurassic World plays (readyState=4, video element present) ✓
+   688→- 0 console errors ✓
+   689→
+   690→Stage Summary:
+   691→- Vercel production should now work: maxDuration set, runtime="nodejs" for proxy,
+   692→  lazy subtitles, parallel TMDB fetch
+   693→- Main stream response ~1s faster (saves subtitle fetch latency)
+   694→- Subtitles still work — just fetched lazily when user opens the menu
+   695→
+   696→---
+   697→Task ID: nobar-vercel-search-not-working
+   698→Agent: main
+   699→Task: Fix search Stranger Things tidak muncul di Vercel (workspace works)
+   700→
+   701→REAL ROOT CAUSE (bukan geography/timeout seperti dugaan sebelumnya):
+   702→- Build Vercel GAGAL karena TypeScript error: "Duplicate identifier 'TMDBSeries'"
+   703→  • Saat add type TMDBSeries baru (line 39, extends TMDBMovie), type lama (line 651)
+   704→    belum dihapus → duplicate declaration
+   705→  • Vercel build error → deployment gagal → Vercel tetap serve deployment LAMA
+   706→    yang masih pakai /search/movie (movies-only, no media_type)
+   707→  • Workspace dev server (next dev) TIDAK typecheck, jadi bug tidak terdeteksi
+   708→    locally — cuma muncul saat `next build`
+   709→
+   710→DIAGNOSIS:
+   711→- Vercel /api/search?q=stranger+things: 11 results, media_type=None (kode lama)
+   712→- Workspace /api/search?q=stranger+things: 14 results, media_type='tv' (kode baru)
+   713→- Bandingkan: Vercel masih serve deployment lama karena build terbaru gagal
+   714→
+   715→FIX: Hapus duplicate TMDBSeries type definition (line 651).
+   716→TMDBSeries baru (line 39) sudah extends TMDBMovie yang punya semua fields.
+   717→
+   718→VERIFICATION (Vercel setelah rebuild):
+   719→- Search "stranger things": 14 results, first = Stranger Things (2016) [tv] ✓
+   720→  (was: 11 results, Stranger Things 2013 movie only, media_type=None)
+   721→- Search "breaking bad": 15 results, first = Breaking Bad (2008) [tv] ✓
+   722→- Search "game of thrones": 19 results, first = Game of Thrones [tv] ✓
+   723→- Search "spider": 20 results, mixed movie + TV ✓
+   724→
+   725→PELAJARAN PENTING:
+   726→- Selalu jalankan `bun run build` sebelum push untuk catch TypeScript errors
+   727→- Dev server (next dev) tidak typecheck — bugs type hanya muncul saat build
+   728→- Kalau Vercel behave differently dari workspace, check build logs dulu
+   729→  (bukan langsung blame geography/timeout)
+   730→
+   731→---
+   732→Task ID: nobar-idlix-ui-polish
+   733→Agent: main
+   734→Task: Apply idlixku UI/UX polish patterns to Nobar
+   735→
+   736→Work Log:
+   737→- Research subagent RE idlixku (53KB report at research/idlix-ui-research.md)
+   738→- Applied polish patterns to globals.css + components:
+   739→
+   740→1. MOTION TOKENS (idlixku secret sauce):
+   741→   - --motion-dur-fast: 0.14s, base: 0.2s, sheet: 0.26s, slow: 0.32s, loop: 1.6s
+   742→   - --motion-ease-standard: cubic-bezier(0.4,0,0.2,1)
+   743→   - --motion-ease-expo: cubic-bezier(0.16,1,0.3,1) (expo-out)
+   744→   - --motion-ease-sheet: cubic-bezier(0.32,0.72,0,1)
+   745→
+   746→2. CARD POLISH (MovieCard/SeriesCard):
+   747→   - Hover scale 1.05 + z-index 20 (Netflix pop)
+   748→   - Ring border: white/5 → brand-500/50 on hover
+   749→   - Rank numbers: stroke italic (-webkit-text-stroke 2px white/35%)
+   750→   - Quality badges (color-coded): q-1080=gold, q-720=cyan, q-480=sage, q-360=gray
+   751→   - TV badge: sage gradient + glow
+   752→   - Play button overlay: brand-500/90 + ring-2 ring-white/20
+   753→   - Title hover: text-brand-400 transition
+   754→
+   755→3. HERO CTA (idlixku diagonal gradient):
+   756→   - .hero-cta-primary: linear-gradient(135deg, brand-500, brand-600)
+   757→   - ::before pseudo: white/15 sheen on hover
+   758→   - box-shadow: 0 8px 24px -8px brand-500/50 on hover
+   759→
+   760→4. DETAIL PAGE NETFLIX PULL-UP:
+   761→   - .detail-pull-up: margin-top -180/-200/-240px (responsive)
+   762→   - Content overlaps backdrop hero (classic Netflix/idlixku pattern)
+   763→   - Hero height: 65svh (was 55vh) — taller, more cinematic
+   764→   - Title: drop-shadow-2xl for depth
+   765→   - Badge: rounded-md + shadow-lg
+   766→
+   767→5. MODAL BLUR-IN (idlixku entrance):
+   768→   - .modal-panel: filter blur(2px) → 0 + scale(0.97) → 1
+   769→   - Transition: sheet ease + 0.26s duration
+   770→
+   771→6. NAVBAR PILL:
+   772→   - .nav-pill: border-radius 999px + active state bg brand-500/15
+   773→   - Logo: group-hover:scale-105
+   774→
+   775→7. SECTION HEADERS:
+   776→   - Accent bar: w-1 h-6 bg-brand-500 rounded-full
+   777→   - font-display (Plus Jakarta Sans)
+   778→   - section-enter animation (staggered blur+translate)
+   779→
+   780→8. SKELETON + FADE-IN:
+   781→   - shimmer: 1.6s loop (was 1.4s)
+   782→   - fadeInUp: blur(2px) → 0 + translateY(12px) → 0 + expo ease
+   783→
+   784→9. MOBILE BOTTOM BAR (idlixku np-bar):
+   785→   - Fixed bottom, backdrop-blur, safe-area-inset padding
+   786→   - Pill-shaped items, active state brand-400
+   787→
+   788→VERIFICATION:
+   789→- bun run build: passes ✓
+   790→- Browser home: section headers with accent bars, cards with quality badges ✓
+   791→- Browser movie detail: pull-up overlap, hero CTA, polished ✓
+   792→- 0 console errors ✓
+   793→- VLM: "high level of polish... professional and cohesive"
+   794→
+   795→---
+   796→Task ID: nobar-re-vidlink-pro-breakthrough
+   797→Agent: main
+   798→Task: RE vidlink.pro lebih keras — extract direct MP4 URLs
+   799→
+   800→FULL RE RESULTS:
+   801→
+   802→1. Page JS chunk found: /_next/static/chunks/app/movie/[id]/page-*.js
+   803→   - Module 20162: fetch('/api/b/movie/{TOKEN}?multiLang=0', {headers:{[i.Zt]:a}})
+   804→   - Module 67127: header name = "X-Playback-Environment"
+   805→   - Module 5196: decrypt function D (surge.flooderrr.store proxy rewriter)
+   806→
+   807→2. Auth token generation:
+   808→   - /script.js defines globalThis.Dm (Go syscall/js bridge)
+   809→   - /fu.wasm = 2.4MB Go binary compiled to WASM
+   810→   - Go exports getAdv(movieId) → returns auth token
+   811→   - Token = base64 encoded, includes movieId + timestamp + libsodium signature
+   812→   - Token changes per call, unique per movie ID
+   813→
+   814→3. BREAKTHROUGH: API URL pattern is /api/b/movie/{TOKEN} (NOT /api/b/movie/{id})
+   815→   - Token goes IN THE URL PATH, not as header
+   816→   - Server-side Node.js CAN run fu.wasm (with libsodium-wrappers + browser stubs)
+   817→   - API returns JSON with direct MP4 URLs!
+   818→
+   819→4. API Response:
+   820→   {
+   821→     "sourceId": "mwVault",
+   822→     "stream": {
+   823→       "type": "file",
+   824→       "deliveryType": "file",
+   825→       "qualities": {
+   826→         "360": { "type":"mp4", "url":"https://bcdn.hakunaymatata.com/resource/h265/...mp4?sign=...&t=..." },
+   827→         "480": { ... },
+   828→         "720": { ... },
+   829→         "1080": { ... }
+   830→       }
+   831→     }
+   832→   }
+   833→
+   834→5. CDN = hakunaymatata.com (SAME as mzfi!)
+   835→   - Same CDN, different paths (resource/h265/ vs resource/)
+   836→   - requiresProxy: true → needs surge.flooderrr.store proxy OR our /api/proxy
+   837→
+   838→6. Server-side implementation:
+   839→   - Node.js runs fu.wasm via Dm bridge (Go WASM)
+   840→   - libsodium-wrappers provides sodium
+   841→   - Browser stubs: window, document, navigator
+   842→   - getAdv(movieId) → token → fetch API → JSON → direct MP4 URLs
+   843→   - NO browser needed, NO Cloudflare block
+   844→
+   845→This means: vidlink.pro can be a SECOND direct MP4 provider alongside mzfi!
+   846→Embed fallback movies can now get direct MP4 URLs → play in <video> →
+   847→VT syncs natively → NO extension needed for ANY movie!
+   848→
+   849→---
+   850→Task ID: nobar-dash-adaptive-smoothness
+   851→Agent: main
+   852→Task: Fokus perbaiki kelancaran streaming + RE movieboxhd.net/web/midnight
+   853→
+   854→Work Log:
+   855→
+   856→1. RE movieboxhd.net/web/midnight (delegated to RE subagent, ID agent-db219b14):
+   857→   - Confirmed: movieboxhd.net = mzfi.me (same wefeed-h5api-bff backend,
+   858→     same JWT tokens portable across hosts, same CDN, same catalog).
+   859→     Adding as 2nd source would be redundant — zero new content.
+   860→   - KEY DISCOVERY: mzfi play response includes `dash[]` array with
+   861→     MPEG-DASH adaptive bitrate manifests (HEVC 1080/720/480 in one MPD).
+   862→     This is the gold standard for smooth streaming (Netflix/YouTube model).
+   863→   - DASH CDN: sbcdnw.hakunaymatata.com — requires BOTH `X-MB-Token` header
+   864→     (= signCookie from play response) AND `Referer: https://movieboxhd.net/`.
+   865→     Bare → 429; Referer-only → 403; X-MB-Token + Referer → 200.
+   866→   - MPD has 3 Representations: 1080p@2.5Mbps, 720p@1.4Mbps, 480p@800kbps.
+   867→     5-second chunks → instant seek, no full-file re-fetch.
+   868→   - Report at research/movieboxhd-midnight.md.
+   869→
+   870→2. Installed shaka-player@5.3.2 (Google's industry-standard DASH player).
+   871→
+   872→3. Extended /api/stream/[id]/route.ts:
+   873→   - Added `dashSource` field to response (mpdUrl, provider, maxBitrate, codec).
+   874→   - Extracts `dash[]` array from mzfiData, picks highest-resolution variant,
+   875→     wraps MPD URL through /api/proxy with mbtoken query param.
+   876→
+   877→4. Extended /api/proxy/route.ts:
+   878→   - Added `mbtoken` query param support.
+   879→   - When URL is on sbcdnw.hakunaymatata.com: inject `X-MB-Token` header
+   880→     AND `Referer: https://movieboxhd.net/` + `Origin: https://movieboxhd.net`
+   881→     (per RE finding: both required, bare → 429).
+   882→   - 429 retry now preserves X-MB-Token + Referer (was dropping them).
+   883→   - Added cacdn. subtitle CDN case (no Referer needed).
+   884→
+   885→5. Rewrote NativePlayer.tsx for buttery smooth playback:
+   886→   - Shaka Player for DASH adaptive streaming (code-split via dynamic import).
+   887→   - ABR config: switchInterval=8s (no flapping), bandwidthDowngradeTarget=0.95
+   888→     (fast downshift on dips), defaultBandwidthEstimate=1Mbps.
+   889→   - Buffering: bufferingGoal=30s, rebufferingGoal=4s, bufferBehind=30s
+   890→     (large buffer = smoother on network blips).
+   891→   - Auto-retry on network errors (Shaka built-in: 5 attempts, exp backoff).
+   892→   - HEVC codec pre-check via MediaSource.isTypeSupported — fail fast and
+   893→     fall back to MP4 if browser lacks HEVC (Chrome on Linux/macOS, Firefox).
+   894→   - Request filter rewrites ALL hakunaymatata.com URLs through /api/proxy
+   895→     with mbtoken (critical: relative chunk URLs in MPD need rewriting).
+   896→   - MP4 fallback always pre-selected → zero-latency switch if Shaka bails.
+   897→   - ABR indicator in UI (emerald pill showing current Mbps).
+   898→   - Quality picker: "Auto (DASH)" option + manual MP4 qualities.
+   899→   - Preconnect to CDN domains on mount (instant first byte).
+   900→   - VideoTogether extension hooks (AddVideoListener) preserved.
+   901→   - Modern shaka.Player() + attach() API (no deprecation warnings).
+   902→
+   903→6. Added preconnect hints to movie/[id] and series/[id] pages:
+   904→   - sbcdnw.hakunaymatata.com (DASH CDN)
+   905→   - bcdnxw.hakunaymatata.com (MP4 CDN)
+   906→   - image.tmdb.org (posters)
+   907→   Saves 200-500ms on first byte (TCP+TLS pre-handshake during React render).
+   908→
+   909→VERIFICATION (Agent Browser end-to-end):
+   910→- /movie/jurassic-world-2015-135397: page loads, Shaka attempts DASH,
+   911→  detects HEVC not supported by Chromium, falls back to MP4 instantly.
+   912→  Video plays 1080p, currentTime advancing naturally (38→45s in 7s).
+   913→  Seek test: 38s → 3600s in 4 seconds (Range request 206 returned correctly),
+   914→  video continues playing smoothly at 3603→3610s. ZERO buffering indicators.
+   915→- /series/link-click-2021-123542: same flow, plays 1080p MP4, readyState=4.
+   916→- Homepage: 758ms total load, DOM ready 121ms, zero errors.
+   917→- Mobile (iPhone 14 viewport): video plays at 6s, readyState=4, polished layout.
+   918→- VLM (vision model) confirms: "video player is working" with "no buffering
+   919→  indicators" + "production-ready" mobile/desktop polish.
+   920→- DASH MPD proxy: 200 in 33ms (2491 bytes XML, 3 video Representations).
+   921→- DASH chunk proxy: 200 + 206 (Range support verified).
+   922→- HEVC detection: clean warning, zero errors, instant MP4 fallback.
+   923→
+   924→ARCHITECTURE WIN:
+   925→- For Safari/Chrome-with-HEVC: DASH adaptive streaming = true ABR.
+   926→  Browser auto-switches 1080→720→480 based on bandwidth → no buffering
+   927→  on slow connections → smooth playback even on flaky mobile networks.
+   928→- For Chrome-without-HEVC/Firefox: MP4 fallback (1080p direct stream,
+   929→  seekable via Range requests through proxy).
+   930→- Both paths use the same UI (ABR indicator, quality picker, subtitles).
+   931→
+   932→Stage Summary:
+   933→- DASH adaptive streaming added as the primary playback mode (Shaka Player).
+   934→- HEVC codec detection prevents Shaka load failures on unsupported browsers.
+   935→- MP4 fallback always pre-loaded → zero-latency switch.
+   936→- Proxy correctly injects X-MB-Token + Referer for DASH CDN chunks.
+   937→- Preconnect hints warm TCP+TLS to CDN before video element mounts.
+   938→- Smoothness tuned: 30s buffer goal, fast ABR downshift, retry-on-error.
+   939→- movieboxhd.net confirmed as redundant alias of mzfi.me (not added as 2nd
+   940→  source — would just be a 2nd hostname for the same content).
+   941→

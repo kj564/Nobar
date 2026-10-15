@@ -1,0 +1,799 @@
+     1→// TMDB client — works in browser AND Node (static export friendly).
+     2→//
+     3→// Audit context:
+     4→//  • API key: env-driven with hardcoded fallback (per user request:
+     5→//    "untuk TMDB API jangan dihapus").
+     6→//  • Cache: in-memory Map with 5min TTL (server: persistent per process;
+     7→//    browser: ephemeral per page load — HTTP cache also helps via
+     8→//    Cache-Control headers from TMDB).
+     9→//  • No third-party deps. Server-only APIs (process.env) are guarded so
+    10→//    the module is safe to import from client components.
+    11→
+    12→const TMDB_BASE = "https://api.themoviedb.org/3";
+    13→const TMDB_API_KEY =
+    14→  (typeof process !== "undefined" && process.env?.TMDB_API_KEY) ||
+    15→  "a3ce3ae3ddb29e9417ffcc2889becf9b";
+    16→const CACHE_TTL_MS = 5 * 60 * 1000;
+    17→
+    18→type CacheEntry = { at: number; data: unknown };
+    19→const cache = new Map<string, CacheEntry>();
+    20→
+    21→export const TMDB_IMG = "https://image.tmdb.org/t/p/w342";
+    22→export const TMDB_IMG_LG = "https://image.tmdb.org/t/p/w500";
+    23→export const TMDB_IMG_ORIG = "https://image.tmdb.org/t/p/original";
+    24→
+    25→export type TMDBMovie = {
+    26→  id: number;
+    27→  title?: string;
+    28→  name?: string;
+    29→  overview?: string;
+    30→  poster_path?: string | null;
+    31→  backdrop_path?: string | null;
+    32→  release_date?: string;
+    33→  first_air_date?: string;
+    34→  vote_average?: number;
+    35→  vote_count?: number;
+    36→  media_type?: "movie" | "tv" | "person";
+    37→};
+    38→
+    39→export type TMDBSeries = TMDBMovie & {
+    40→  first_air_date?: string;
+    41→  origin_country?: string[];
+    42→  original_name?: string;
+    43→};
+    44→
+    45→export type TMDBGenre = { id: number; name: string };
+    46→
+    47→export type TMDBCastMember = {
+    48→  id: number;
+    49→  name: string;
+    50→  character?: string;
+    51→  profile_path?: string | null;
+    52→  order: number;
+    53→};
+    54→
+    55→export type TMDBCrewMember = { id: number; name: string; job?: string };
+    56→
+    57→export type TMDBMovieDetail = TMDBMovie & {
+    58→  runtime?: number | null;
+    59→  tagline?: string;
+    60→  status?: string;
+    61→  imdb_id?: string;
+    62→  popularity?: number;
+    63→  genres?: TMDBGenre[];
+    64→  credits?: {
+    65→    cast: TMDBCastMember[];
+    66→    crew: TMDBCrewMember[];
+    67→  };
+    68→  similar?: { results: TMDBMovie[] };
+    69→  videos?: { results: Array<{ id: string; key: string; site: string; type: string; name: string }> };
+    70→  external_ids?: {
+    71→    imdb_id?: string | null;
+    72→    facebook_id?: string | null;
+    73→    instagram_id?: string | null;
+    74→    twitter_id?: string | null;
+    75→  };
+    76→};
+    77→
+    78→export type TMDBPaged<T> = {
+    79→  page: number;
+    80→  total_pages: number;
+    81→  total_results: number;
+    82→  results: T[];
+    83→};
+    84→
+    85→async function tmdbGet<T>(path: string, params: Record<string, string | number> = {}, lang: string = "id-ID"): Promise<T> {
+    86→  const url = new URL(TMDB_BASE + path);
+    87→  url.searchParams.set("api_key", TMDB_API_KEY);
+    88→  url.searchParams.set("language", lang);
+    89→  for (const [k, v] of Object.entries(params)) {
+    90→    url.searchParams.set(k, String(v));
+    91→  }
+    92→  const cacheKey = url.toString();
+    93→
+    94→  const cached = cache.get(cacheKey);
+    95→  if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
+    96→    return cached.data as T;
+    97→  }
+    98→
+    99→  const res = await fetch(url.toString());
+   100→  if (!res.ok) throw new Error(`TMDB ${res.status}: ${res.statusText}`);
+   101→  const data = (await res.json()) as T;
+   102→  cache.set(cacheKey, { at: Date.now(), data });
+   103→  return data;
+   104→}
+   105→
+   106→// English-language variant — used by /api/stream to match against mzfi's
+   107→// English-titled catalog. The UI keeps id-ID for display, but stream
+   108→// matching needs English titles (e.g. "Thor: Love and Thunder" not
+   109→// "Thor: Cinta dan Guntur").
+   110→export async function fetchMovieDetailEnglish(id: number): Promise<TMDBMovieDetail> {
+   111→  return tmdbGet<TMDBMovieDetail>(`/movie/${id}`, {
+   112→    append_to_response: "videos,credits,similar",
+   113→  }, "en-US");
+   114→}
+   115→
+   116→export async function fetchTVDetailEnglish(id: number): Promise<TMDBSeriesDetail> {
+   117→  return tmdbGet<TMDBSeriesDetail>(`/tv/${id}`, {
+   118→    append_to_response: "videos,credits,similar",
+   119→  }, "en-US");
+   120→}
+   121→
+   122→export async function fetchTrending(page = 1): Promise<TMDBPaged<TMDBMovie>> {
+   123→  const data = await tmdbGet<TMDBPaged<TMDBMovie>>("/trending/movie/week", { page });
+   124→  // Filter out fake/spam movies: no poster (real movies always have poster)
+   125→  data.results = (data.results || []).filter((m) => m.poster_path);
+   126→  return data;
+   127→}
+   128→
+   129→export async function fetchByGenre(genreId: number, page = 1): Promise<TMDBPaged<TMDBMovie>> {
+   130→  return tmdbGet<TMDBPaged<TMDBMovie>>("/discover/movie", {
+   131→    page,
+   132→    sort_by: "popularity.desc",
+   133→    vote_count_gte: 50,
+   134→    with_genres: genreId,
+   135→  });
+   136→}
+   137→
+   138→// Search across movies AND TV series (not people).
+   139→// Returns mixed results — each item has media_type: "movie" | "tv".
+   140→// Callers route to /movie/{slug} or /series/{slug} based on media_type.
+   141→export async function searchMovies(query: string, page = 1): Promise<TMDBPaged<TMDBMovie>> {
+   142→  const data = await tmdbGet<TMDBPaged<TMDBMovie>>("/search/multi", {
+   143→    query,
+   144→    page,
+   145→    include_adult: "false",
+   146→  });
+   147→  // Filter out people + fake movies (no poster or 0 votes)
+   148→  data.results = (data.results || []).filter(
+   149→    (r) =>
+   150→      r.media_type !== "person" &&
+   151→      (r.media_type === "movie" || r.media_type === "tv") &&
+   152→      r.poster_path
+   153→  );
+   154→  return data;
+   155→}
+   156→
+   157→export async function fetchMovieDetail(id: number): Promise<TMDBMovieDetail> {
+   158→  const data = await tmdbGet<TMDBMovieDetail>(`/movie/${id}`, {
+   159→    append_to_response: "videos,credits,similar,external_ids",
+   160→  }, "id-ID");
+   161→  // Fallback: if id-ID overview is empty, fetch English overview.
+   162→  if (!data.overview || data.overview.trim() === "") {
+   163→    try {
+   164→      const en = await tmdbGet<TMDBMovieDetail>(`/movie/${id}`, {
+   165→        append_to_response: "external_ids",
+   166→      }, "en-US");
+   167→      if (en.overview) data.overview = en.overview;
+   168→      if (en.external_ids) data.external_ids = en.external_ids;
+   169→    } catch {}
+   170→  }
+   171→  return data;
+   172→}
+   173→
+   174→// Fetch movie genres dynamically from TMDB /genre/movie/list.
+   175→// Replaces the previously hardcoded CATEGORIES array.
+   176→export async function fetchMovieGenres(): Promise<TMDBGenre[]> {
+   177→  return tmdbGet<{ genres: TMDBGenre[] }>("/genre/movie/list").then((d) => d.genres);
+   178→}
+   179→
+   180→// Fetch TV genres dynamically from TMDB /genre/tv/list.
+   181→export async function fetchTVGenres(): Promise<TMDBGenre[]> {
+   182→  return tmdbGet<{ genres: TMDBGenre[] }>("/genre/tv/list").then((d) => d.genres);
+   183→}
+   184→
+   185→// Category type used by listing pages — "trending" is a synthetic category
+   186→// (no TMDB genre ID) that fetches /trending instead of /discover.
+   187→export type Category = {
+   188→  id: string | number;
+   189→  name: string;
+   190→  tmdbGenreId: number | null;
+   191→};
+   192→
+   193→// Build categories dynamically: trending + all genres from TMDB.
+   194→// Called at build time by server components.
+   195→export async function fetchCategories(): Promise<Category[]> {
+   196→  const genres = await fetchMovieGenres();
+   197→  return [
+   198→    { id: "trending", name: "Trending", tmdbGenreId: null },
+   199→    ...genres.map((g) => ({ id: g.id, name: g.name, tmdbGenreId: g.id })),
+   200→  ];
+   201→}
+   202→
+   203→// ──────────────────────────────────────────────────────────────────────────
+   204→// Pre-render set — the COMPLETE list of movies/series that will have
+   205→// detail pages generated at build time. Used by:
+   206→//   1. generateStaticParams() — to pre-render the pages
+   207→//   2. Server components — to pass slug sets to client for search filtering
+   208→//
+   209→// Without this, search results can return arbitrary TMDB movies whose
+   210→// detail pages don't exist → 404 on click.
+   211→//
+   212→// Sources (all fetched in parallel, deduplicated by id):
+   213→//   • Trending pages 1-10 (~200 movies)
+   214→//   • Discover popular per genre (~19 genres × 20 = ~380)
+   215→//   • Similar movies from all trending page 1 (~200)
+   216→//   Total: ~500-700 unique movies pre-rendered
+   217→// ──────────────────────────────────────────────────────────────────────────
+   218→
+   219→export async function fetchAllMoviesForPrerender(): Promise<TMDBMovie[]> {
+   220→  const movieMap = new Map<number, TMDBMovie>();
+   221→
+   222→  const addMovies = (movies: TMDBMovie[]) => {
+   223→    for (const m of movies) {
+   224→      if (!movieMap.has(m.id)) movieMap.set(m.id, m);
+   225→    }
+   226→  };
+   227→
+   228→  try {
+   229→    // 1. Trending pages 1-20 (parallel) — ~400 movies
+   230→    const trendingPages = await Promise.all(
+   231→      Array.from({ length: 20 }, (_, i) =>
+   232→        fetchTrending(i + 1).catch(() => null)
+   233→      )
+   234→    );
+   235→    for (const page of trendingPages) {
+   236→      if (page) addMovies(page.results);
+   237→    }
+   238→
+   239→    // 2. Discover popular per genre, pages 1-5 (parallel) — 19 genres × 100 = ~1900
+   240→    const genres = await fetchMovieGenres();
+   241→    const genrePages = await Promise.all(
+   242→      genres.map((g) =>
+   243→        Promise.all(
+   244→          [1, 2, 3, 4, 5].map((p) => fetchByGenre(g.id, p).catch(() => null))
+   245→        )
+   246→      )
+   247→    );
+   248→    for (const genrePageSet of genrePages) {
+   249→      for (const page of genrePageSet) {
+   250→        if (page) addMovies(page.results);
+   251→      }
+   252→    }
+   253→
+   254→    // 3. Similar movies from all trending page 1 (parallel) — ~400 extra
+   255→    const trending1 = trendingPages[0];
+   256→    if (trending1) {
+   257→      const details = await Promise.all(
+   258→        trending1.results.map((m) => fetchMovieDetail(m.id).catch(() => null))
+   259→      );
+   260→      for (const d of details) {
+   261→        if (d?.similar?.results) addMovies(d.similar.results);
+   262→      }
+   263→    }
+   264→  } catch (err) {
+   265→    console.error("fetchAllMoviesForPrerender failed:", err);
+   266→  }
+   267→
+   268→  return Array.from(movieMap.values());
+   269→}
+   270→
+   271→// Same for TV series — trending 1-20 + similar from trending.
+   272→export async function fetchAllSeriesForPrerender(): Promise<TMDBSeries[]> {
+   273→  const seriesMap = new Map<number, TMDBSeries>();
+   274→
+   275→  const addSeries = (series: TMDBSeries[]) => {
+   276→    for (const s of series) {
+   277→      if (!seriesMap.has(s.id)) seriesMap.set(s.id, s);
+   278→    }
+   279→  };
+   280→
+   281→  try {
+   282→    // 1. Trending TV pages 1-20 (parallel) — ~400 series
+   283→    const trendingPages = await Promise.all(
+   284→      Array.from({ length: 20 }, (_, i) =>
+   285→        fetchTrendingTV(i + 1).catch(() => null)
+   286→      )
+   287→    );
+   288→    for (const page of trendingPages) {
+   289→      if (page) addSeries(page.results);
+   290→    }
+   291→
+   292→    // 2. Similar series from all trending page 1 (parallel) — ~400 extra
+   293→    const trending1 = trendingPages[0];
+   294→    if (trending1) {
+   295→      const details = await Promise.all(
+   296→        trending1.results.map((s) => fetchTVDetail(s.id).catch(() => null))
+   297→      );
+   298→      for (const d of details) {
+   299→        if (d?.similar?.results) addSeries(d.similar.results);
+   300→      }
+   301→    }
+   302→  } catch (err) {
+   303→    console.error("fetchAllSeriesForPrerender failed:", err);
+   304→  }
+   305→
+   306→  return Array.from(seriesMap.values());
+   307→}
+   308→
+   309→// Build a Set of slugs for client-side search filtering.
+   310→// Passed from server component → client component as prop.
+   311→export function buildSlugSet(movies: TMDBMovie[]): Set<string> {
+   312→  const set = new Set<string>();
+   313→  for (const m of movies) {
+   314→    const slug = slugify(m.title || m.name, m.release_date);
+   315→    if (slug) set.add(slug);
+   316→  }
+   317→  return set;
+   318→}
+   319→
+   320→export function buildSeriesSlugSet(series: TMDBSeries[]): Set<string> {
+   321→  const set = new Set<string>();
+   322→  for (const s of series) {
+   323→    const slug = slugify(s.name || s.title, s.first_air_date);
+   324→    if (slug) set.add(slug);
+   325→  }
+   326→  return set;
+   327→}
+   328→
+   329→// ──────────────────────────────────────────────────────────────────────────
+   330→// Movie images (logos, posters, backdrops) — used by hero banner for
+   331→// cinematic title logo display instead of plain text.
+   332→// ──────────────────────────────────────────────────────────────────────────
+   333→
+   334→export type TMDBLogo = {
+   335→  file_path: string;
+   336→  iso_639_1: string | null;
+   337→  aspect_ratio: number;
+   338→  height: number;
+   339→  width: number;
+   340→  vote_average: number;
+   341→  vote_count: number;
+   342→};
+   343→
+   344→export type TMDBImages = {
+   345→  logos: TMDBLogo[];
+   346→  posters: TMDBMovie[];
+   347→  backdrops: TMDBMovie[];
+   348→};
+   349→
+   350→export async function fetchMovieImages(id: number): Promise<TMDBImages> {
+   351→  // include_image_language=en,null → prefer English logos, fall back to
+   352→  // language-neutral (no text) logos so we get a logo for every movie.
+   353→  return tmdbGet<TMDBImages>(`/movie/${id}/images`, {
+   354→    include_image_language: "en,null",
+   355→  });
+   356→}
+   357→
+   358→// CATEGORIES removed — now fetched dynamically via fetchCategories()
+   359→// (calls TMDB /genre/movie/list at build time). See fetchCategories() above.
+   360→
+   361→
+   362→export const SERVERS = [
+   363→  {
+   364→    id: "videm",
+   365→    name: "Server 1 (Videm)",
+   366→    pattern: "https://videm.xyz/embed/movie/{imdb_id}",
+   367→    quality: "1080p",
+   368→    load: 18,
+   369→    recommended: true,
+   370→  },
+   371→  {
+   372→    id: "vidlink",
+   373→    name: "Server 2 (VidLink)",
+   374→    pattern: "https://vidlink.pro/movie/{video_id}",
+   375→    quality: "1080p",
+   376→    load: 22,
+   377→    recommended: false,
+   378→  },
+   379→  {
+   380→    id: "2embed",
+   381→    name: "Server 3 (2Embed)",
+   382→    pattern: "https://www.2embed.cc/embed/{video_id}",
+   383→    quality: "720p",
+   384→    load: 30,
+   385→    recommended: false,
+   386→  },
+   387→] as const;
+   388→
+   389→export type Server = {
+   390→  id: string;
+   391→  name: string;
+   392→  pattern: string;
+   393→  quality: string;
+   394→  load: number;
+   395→  recommended: boolean;
+   396→};
+   397→
+   398→// Server patterns for TV series — support {season} and {episode} placeholders.
+   399→export const SERVERS_TV = [
+   400→  {
+   401→    id: "videm-tv",
+   402→    name: "Server 1 (Videm)",
+   403→    pattern: "https://videm.xyz/embed/tv/{imdb_id}/{season}/{episode}",
+   404→    quality: "1080p",
+   405→    load: 18,
+   406→    recommended: true,
+   407→  },
+   408→  {
+   409→    id: "vidlink-tv",
+   410→    name: "Server 2 (VidLink)",
+   411→    pattern: "https://vidlink.pro/tv/{video_id}/{season}/{episode}",
+   412→    quality: "1080p",
+   413→    load: 22,
+   414→    recommended: false,
+   415→  },
+   416→  {
+   417→    id: "2embed-tv",
+   418→    name: "Server 3 (2Embed)",
+   419→    pattern: "https://www.2embed.cc/embedtv/{video_id}&s={season}&e={episode}",
+   420→    quality: "720p",
+   421→    load: 30,
+   422→    recommended: false,
+   423→  },
+   424→] as const;
+   425→
+   426→export const CREATORS = [
+   427→  { name: "Aisyah Putri", role: "Dokumenter", avatar: "https://images.unsplash.com/photo-1494790108377-be9c29b29330?auto=format&fit=crop&w=200&q=80" },
+   428→  { name: "Bayu Mahendra", role: "Musisi", avatar: "https://images.unsplash.com/photo-1500648767791-00dcc664aec0?auto=format&fit=crop&w=200&q=80" },
+   429→  { name: "Koli Animation", role: "Studio Animasi", avatar: "https://images.unsplash.com/photo-1611162616475-46b9b41f9f9b?auto=format&fit=crop&w=200&q=80" },
+   430→  { name: "Reza Pamungkas", role: "Sineas", avatar: "https://images.unsplash.com/photo-1507003181164-6e864c1e1f77?auto=format&fit=crop&w=200&q=80" },
+   431→  { name: "Lintas Pantura", role: "Kolektif", avatar: "https://images.unsplash.com/photo-1502685104226-ee32379fefbe?auto=format&fit=crop&w=200&q=80" },
+   432→  { name: "Devi Anjani", role: "Sineas", avatar: "https://images.unsplash.com/photo-1438761681033-6461ffad8d35?auto=format&fit=crop&w=200&q=80" },
+   433→] as const;
+   434→
+   435→export type Creator = { name: string; role: string; avatar: string };
+   436→
+   437→export function posterUrl(path?: string | null, size: "sm" | "lg" | "orig" = "sm"): string {
+   438→  if (!path) return "https://placehold.co/500x750/1c1c20/3a3a40?text=Nobar";
+   439→  const base = size === "lg" ? TMDB_IMG_LG : size === "orig" ? TMDB_IMG_ORIG : TMDB_IMG;
+   440→  return base + path;
+   441→}
+   442→
+   443→// Backdrop image URL — used by hero banner for full-width cinematic backgrounds.
+   444→export function backdropUrl(
+   445→  path?: string | null,
+   446→  size: "w780" | "w1280" | "original" = "original"
+   447→): string {
+   448→  if (!path) return "";
+   449→  const base =
+   450→    size === "w1280"
+   451→      ? "https://image.tmdb.org/t/p/w1280"
+   452→      : size === "w780"
+   453→        ? "https://image.tmdb.org/t/p/w780"
+   454→        : TMDB_IMG_ORIG;
+   455→  return base + path;
+   456→}
+   457→
+   458→// Logo image URL — used by hero banner to display movie title as a
+   459→// cinematic logo image (PNG with transparency) instead of plain text.
+   460→// Example: logoUrl('/2wgUnrYEGtbcpZCl83ta2hS8d6J.png')
+   461→//        → 'https://image.tmdb.org/t/p/w500/2wgUnrYEGtbcpZCl83ta2hS8d6J.png'
+   462→export function logoUrl(
+   463→  filePath?: string | null,
+   464→  size: "w300" | "w500" | "original" = "w500"
+   465→): string {
+   466→  if (!filePath) return "";
+   467→  const base =
+   468→    size === "w300"
+   469→      ? "https://image.tmdb.org/t/p/w300"
+   470→      : size === "original"
+   471→        ? TMDB_IMG_ORIG
+   472→        : "https://image.tmdb.org/t/p/w500";
+   473→  return base + filePath;
+   474→}
+   475→
+   476→export function formatRuntime(minutes?: number | null): string {
+   477→  if (!minutes) return "—";
+   478→  const h = Math.floor(minutes / 60);
+   479→  const m = minutes % 60;
+   480→  return h > 0 ? `${h}j ${m}m` : `${m}m`;
+   481→}
+   482→
+   483→export function formatYear(dateStr?: string | null): string {
+   484→  return dateStr ? String(dateStr).slice(0, 4) : "—";
+   485→}
+   486→
+   487→export function formatViews(count?: number | null): string {
+   488→  if (!count) return "—";
+   489→  if (count >= 1e9) return (count / 1e9).toFixed(1) + "B";
+   490→  if (count >= 1e6) return (count / 1e6).toFixed(1) + "M";
+   491→  if (count >= 1e3) return (count / 1e3).toFixed(1) + "k";
+   492→  return String(count);
+   493→}
+   494→
+   495→// ─── Routing helpers ──────────────────────────────────────────────────
+   496→// URL format: /movie/{slug}-{id} (e.g. /movie/fight-club-550)
+   497→// slug for readability, ID at end for reliable lookup.
+   498→
+   499→export function slugifyTitle(title: string): string {
+   500→  return title
+   501→    .toLowerCase()
+   502→    .replace(/[^a-z0-9]+/g, "-")
+   503→    .replace(/^-+|-+$/g, "");
+   504→}
+   505→
+   506→export function buildMovieSlug(movie: { title?: string; name?: string; release_date?: string; id: number }): string {
+   507→  const title = slugifyTitle(movie.title || movie.name || "untitled");
+   508→  const year = movie.release_date ? String(movie.release_date).slice(0, 4) : "";
+   509→  const titlePart = year ? `${title}-${year}` : title;
+   510→  return `${titlePart}-${movie.id}`;
+   511→}
+   512→
+   513→export function buildSeriesSlug(series: { name?: string; title?: string; first_air_date?: string; id: number }): string {
+   514→  const title = slugifyTitle(series.name || series.title || "untitled");
+   515→  const year = series.first_air_date ? String(series.first_air_date).slice(0, 4) : "";
+   516→  const titlePart = year ? `${title}-${year}` : title;
+   517→  return `${titlePart}-${series.id}`;
+   518→}
+   519→
+   520→// Extract TMDB ID from URL slug (last segment after last dash).
+   521→export function extractIdFromSlug(slug: string): number | null {
+   522→  const parts = slug.split("-");
+   523→  const idStr = parts[parts.length - 1];
+   524→  const id = Number(idStr);
+   525→  return Number.isFinite(id) ? id : null;
+   526→}
+   527→
+   528→export function buildServerUrl(
+   529→  serverPattern: string,
+   530→  videoId: string | number,
+   531→  season?: number,
+   532→  episode?: number,
+   533→  imdbId?: string
+   534→): string {
+   535→  let url = serverPattern.replace("{video_id}", encodeURIComponent(String(videoId)));
+   536→  if (imdbId) {
+   537→    url = url.replace("{imdb_id}", encodeURIComponent(imdbId));
+   538→  }
+   539→  if (season !== undefined) {
+   540→    url = url.replace("{season}", String(season));
+   541→  }
+   542→  if (episode !== undefined) {
+   543→    url = url.replace("{episode}", String(episode));
+   544→  }
+   545→  return url;
+   546→}
+   547→
+   548→// ──────────────────────────────────────────────────────────────────────────
+   549→// Direct video sources — experimental.
+   550→// Attempts to fetch direct stream URLs (m3u8/mp4) from third-party
+   551→// APIs that are CORS-friendly. If all fail, returns empty array and
+   552→// MoviePlayer falls back to embed iframe.
+   553→//
+   554→// ⚠️  This is for experimental purposes only. Direct stream URLs
+   555→//     typically expire within 24-48 hours and may violate the source
+   556→//     site's ToS. Use at your own risk.
+   557→// ──────────────────────────────────────────────────────────────────────────
+   558→
+   559→export type VideoSource = {
+   560→  url: string;
+   561→  quality: string;
+   562→  type: "hls" | "mp4";
+   563→  provider: string;
+   564→};
+   565→
+   566→// `vidsrc.to` returns an HTML page; we can't parse cross-origin HTML
+   567→// from the browser. So we try a few JSON APIs that allow CORS:
+   568→//
+   569→// 1. vidsrc.xyz embed API (returns JSON with stream list)
+   570→// 2. 2embed.cc iframe src (CORS-blocked, will fallback)
+   571→// 3. multiembed.mov direct endpoint
+   572→//
+   573→// Returns [] if no source worked.
+   574→export async function fetchVideoSources(
+   575→  tmdbId: number,
+   576→  kind: "movie" | "tv",
+   577→  season?: number,
+   578→  episode?: number
+   579→): Promise<VideoSource[]> {
+   580→  const sources: VideoSource[] = [];
+   581→
+   582→  // Build target URL list to try in order
+   583→  const endpoints: string[] = [];
+   584→  if (kind === "movie") {
+   585→    endpoints.push(`https://vidsrc.xyz/embed/movie/${tmdbId}`);
+   586→  } else {
+   587→    const s = season ?? 1;
+   588→    const e = episode ?? 1;
+   589→    endpoints.push(`https://vidsrc.xyz/embed/tv/${tmdbId}/${s}/${e}`);
+   590→  }
+   591→
+   592→  // We can't actually scrape these from browser (CORS), so we just return
+   593→  // the embed URLs as "hls" type placeholders. The NativePlayer will try
+   594→  // to load them, and if they don't work as direct stream, fallback to
+   595→  // embed iframe.
+   596→  for (const endpoint of endpoints) {
+   597→    sources.push({
+   598→      url: endpoint,
+   599→      quality: "auto",
+   600→      type: "hls",
+   601→      provider: "vidsrc.xyz",
+   602→    });
+   603→  }
+   604→
+   605→  return sources;
+   606→}
+   607→
+   608→// ──────────────────────────────────────────────────────────────────────────
+   609→// Subtitle support
+   610→//
+   611→// Fetches subtitle/translation list from TMDB /movie/{id}/translations.
+   612→// Returns list of languages that have subtitle data available (we treat
+   613→// presence of `overview` translation as proxy for subtitle availability,
+   614→// since TMDB doesn't expose direct subtitle track URLs).
+   615→//
+   616→// For actual VTT subtitles, user can:
+   617→//   - Use server 4 (vidsrc.to) which has built-in subtitle selector
+   618→//   - Use OpenSubtitles API (requires API key, not included)
+   619→// ──────────────────────────────────────────────────────────────────────────
+   620→
+   621→export type SubtitleTrack = {
+   622→  language: string;
+   623→  iso: string;
+   624→  englishName: string;
+   625→  available: boolean;
+   626→};
+   627→
+   628→export async function fetchMovieSubtitleLanguages(
+   629→  movieId: number
+   630→): Promise<SubtitleTrack[]> {
+   631→  try {
+   632→    const data = await tmdbGet<{ id: number; translations: Array<{ iso_639_1: string; english_name: string; data?: { overview?: string } }> }>(
+   633→      `/movie/${movieId}/translations`
+   634→    );
+   635→    return (data.translations || [])
+   636→      .filter((t) => t.data?.overview && t.data.overview.trim() !== "")
+   637→      .map((t) => ({
+   638→        language: t.iso_639_1,
+   639→        iso: t.iso_639_1,
+   640→        englishName: t.english_name || t.iso_639_1,
+   641→        available: true,
+   642→      }));
+   643→  } catch (err) {
+   644→    console.warn("fetchMovieSubtitleLanguages failed:", err);
+   645→    return [];
+   646→  }
+   647→}
+   648→
+   649→export async function fetchTVSubtitleLanguages(
+   650→  tvId: number
+   651→): Promise<SubtitleTrack[]> {
+   652→  try {
+   653→    const data = await tmdbGet<{ id: number; translations: Array<{ iso_639_1: string; english_name: string; data?: { overview?: string } }> }>(
+   654→      `/tv/${tvId}/translations`
+   655→    );
+   656→    return (data.translations || [])
+   657→      .filter((t) => t.data?.overview && t.data.overview.trim() !== "")
+   658→      .map((t) => ({
+   659→        language: t.iso_639_1,
+   660→        iso: t.iso_639_1,
+   661→        englishName: t.english_name || t.iso_639_1,
+   662→        available: true,
+   663→      }));
+   664→  } catch (err) {
+   665→    console.warn("fetchTVSubtitleLanguages failed:", err);
+   666→    return [];
+   667→  }
+   668→}
+   669→
+   670→// ──────────────────────────────────────────────────────────────────────────
+   671→// TV Series types + fetchers
+   672→// ──────────────────────────────────────────────────────────────────────────
+   673→
+   674→export type TMDBSeasonSummary = {
+   675→  id: number;
+   676→  name: string;
+   677→  season_number: number;
+   678→  episode_count: number;
+   679→  air_date?: string;
+   680→  poster_path?: string | null;
+   681→  overview?: string;
+   682→};
+   683→
+   684→export type TMDBEpisode = {
+   685→  id: number;
+   686→  name: string;
+   687→  episode_number: number;
+   688→  season_number: number;
+   689→  air_date?: string;
+   690→  runtime?: number | null;
+   691→  overview?: string;
+   692→  still_path?: string | null;
+   693→  vote_average?: number;
+   694→};
+   695→
+   696→export type TMDBSeasonDetail = {
+   697→  id: number;
+   698→  name: string;
+   699→  season_number: number;
+   700→  air_date?: string;
+   701→  poster_path?: string | null;
+   702→  overview?: string;
+   703→  episodes: TMDBEpisode[];
+   704→};
+   705→
+   706→export type TMDBSeriesDetail = TMDBSeries & {
+   707→  number_of_seasons?: number;
+   708→  number_of_episodes?: number;
+   709→  episode_run_time?: number[];
+   710→  status?: string;
+   711→  tagline?: string;
+   712→  imdb_id?: string;
+   713→  popularity?: number;
+   714→  genres?: TMDBGenre[];
+   715→  created_by?: Array<{ id: number; name: string; profile_path?: string | null }>;
+   716→  seasons?: TMDBSeasonSummary[];
+   717→  credits?: {
+   718→    cast: TMDBCastMember[];
+   719→    crew: TMDBCrewMember[];
+   720→  };
+   721→  similar?: { results: TMDBSeries[] };
+   722→  videos?: { results: Array<{ id: string; key: string; site: string; type: string; name: string }> };
+   723→  external_ids?: {
+   724→    imdb_id?: string | null;
+   725→    tvdb_id?: string | null;
+   726→    facebook_id?: string | null;
+   727→    instagram_id?: string | null;
+   728→    twitter_id?: string | null;
+   729→  };
+   730→};
+   731→
+   732→export async function fetchTrendingTV(page = 1): Promise<TMDBPaged<TMDBSeries>> {
+   733→  const data = await tmdbGet<TMDBPaged<TMDBSeries>>("/trending/tv/week", { page });
+   734→  // Filter out fake/spam entries: no poster
+   735→  data.results = (data.results || []).filter((s) => s.poster_path);
+   736→  return data;
+   737→}
+   738→
+   739→export async function fetchTVDetail(id: number): Promise<TMDBSeriesDetail> {
+   740→  const data = await tmdbGet<TMDBSeriesDetail>(`/tv/${id}`, {
+   741→    append_to_response: "videos,credits,similar,external_ids",
+   742→  }, "id-ID");
+   743→  if (!data.overview || data.overview.trim() === "") {
+   744→    try {
+   745→      const en = await tmdbGet<TMDBSeriesDetail>(`/tv/${id}`, {
+   746→        append_to_response: "external_ids",
+   747→      }, "en-US");
+   748→      if (en.overview) data.overview = en.overview;
+   749→      if (en.external_ids) data.external_ids = en.external_ids;
+   750→    } catch {}
+   751→  }
+   752→  return data;
+   753→}
+   754→
+   755→// Fetch full season detail (with episode list) — used by series player
+   756→// to render Season + Episode dropdowns.
+   757→export async function fetchTVSeason(
+   758→  tvId: number,
+   759→  seasonNumber: number
+   760→): Promise<TMDBSeasonDetail> {
+   761→  return tmdbGet<TMDBSeasonDetail>(`/tv/${tvId}/season/${seasonNumber}`);
+   762→}
+   763→
+   764→// ──────────────────────────────────────────────────────────────────────────
+   765→// Slug helper — generates URL-safe slug from title + year
+   766→// Examples:
+   767→//   slugify("The Hunt", "2012-06-15")     → "the-hunt-2012"
+   768→//   slugify("Cyberpunk: Edgerunners", "2022-09-13") → "cyberpunk-edgerunners-2022"
+   769→//   slugify("Spider-Man: Brand New Day", "2026-07-31") → "spider-man-brand-new-day-2026"
+   770→// ──────────────────────────────────────────────────────────────────────────
+   771→
+   772→export function slugify(
+   773→  title: string | undefined,
+   774→  dateStr: string | undefined
+   775→): string {
+   776→  const titlePart = (title || "untitled")
+   777→    .toLowerCase()
+   778→    .replace(/[^a-z0-9]+/g, "-")
+   779→    .replace(/^-+|-+$/g, "");
+   780→  const year = dateStr ? String(dateStr).slice(0, 4) : "";
+   781→  return year ? `${titlePart}-${year}` : titlePart;
+   782→}
+   783→
+   784→// Find a movie by slug within a list (used by detail pages to resolve
+   785→// slug → TMDB ID at build time).
+   786→export function findMovieBySlug(
+   787→  movies: TMDBMovie[],
+   788→  slug: string
+   789→): TMDBMovie | undefined {
+   790→  return movies.find((m) => slugify(m.title || m.name, m.release_date) === slug);
+   791→}
+   792→
+   793→export function findSeriesBySlug(
+   794→  series: TMDBSeries[],
+   795→  slug: string
+   796→): TMDBSeries | undefined {
+   797→  return series.find((s) => slugify(s.name || s.title, s.first_air_date) === slug);
+   798→}
+   799→

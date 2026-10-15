@@ -1,0 +1,1180 @@
+     1→#include "field.hh"
+     2→
+     3→#include "rucksack_item.hh"
+     4→
+     5→// TODO: move those around
+     6→
+     7→struct Unk_080E93F8
+     8→{
+     9→    /* +00 */ Unk_Something const * unk_00;
+    10→    /* +04 */ u8 unk_04;
+    11→    /* +05 */ u8 unk_05;
+    12→    /* +06 */ u8 unk_06;
+    13→    /* +07 */ u8 unk_07;
+    14→    /* +08 */ u8 unk_08;
+    15→    /* +09 */ u8 unk_09;
+    16→    /* +0A */ u16 unk_0A;
+    17→};
+    18→
+    19→extern Unk_080E93F8 const gUnk_080E93F8[];
+    20→
+    21→extern u32 const gUnk_080E8D14[][21];
+    22→
+    23→struct Unk_080E8CC4
+    24→{
+    25→    /* +00 */ u8 unk_00;
+    26→    /* +01 */ u8 unk_01;
+    27→    /* +02 */ u8 unk_02;
+    28→    /* +03 */ u8 unk_03;
+    29→    /* +04 */ u8 unk_04;
+    30→    /* +05 */ u8 unk_05;
+    31→    /* +06 */ u8 unk_06;
+    32→    /* +07 */ u8 unk_07;
+    33→};
+    34→
+    35→extern Unk_080E8CC4 const gUnk_080E8CC4[4][2];
+    36→extern Unk_080E8CC4 const gUnk_080E8D04;
+    37→extern Unk_080E8CC4 const gUnk_080E8D0C;
+    38→
+    39→extern u8 SHOULD_BE(const) gUnk_086D6518[];
+    40→extern u8 SHOULD_BE(const) gUnk_086D6520[];
+    41→extern u8 SHOULD_BE(const) gUnk_086D6528[];
+    42→
+    43→extern Unk_Something SHOULD_BE(const) gUnk_086D6458;
+    44→extern Unk_Something SHOULD_BE(const) gUnk_086D6608;
+    45→
+    46→FieldPlot::FieldPlot()
+    47→    : unk_00_00(0), unk_00_02(0), unk_00_08(0), unk_00_0C(0), unk_00_11(method_0800A014())
+    48→{
+    49→}
+    50→
+    51→FieldPlot::FieldPlot(u32 arg_1, u32 arg_2, u32 arg_3)
+    52→    : unk_00_00(arg_1), unk_00_02(arg_2), unk_00_08(arg_3), unk_00_0C(0), unk_00_11(method_0800A014())
+    53→{
+    54→}
+    55→
+    56→u32 FieldPlot::method_0800A014() const
+    57→{
+    58→    u32 result = 1;
+    59→
+    60→    if (GetUnk8() != 0)
+    61→    {
+    62→        switch (unk_00_02)
+    63→        {
+    64→            case 0x1A:
+    65→                result = 6;
+    66→                break;
+    67→
+    68→            case 0x1B:
+    69→            case 0x1C:
+    70→            case 0x1D:
+    71→            case 0x1E:
+    72→                result = 6;
+    73→                break;
+    74→
+    75→            case 0x23:
+    76→            case 0x24:
+    77→            case 0x25:
+    78→            case 0x26:
+    79→                result = 6;
+    80→                break;
+    81→
+    82→            case 0x1F:
+    83→            case 0x20:
+    84→            case 0x21:
+    85→            case 0x22:
+    86→                result = 3;
+    87→                break;
+    88→        }
+    89→    }
+    90→
+    91→    return result;
+    92→}
+    93→
+    94→bool FieldPlot::method_0800A07C() const
+    95→{
+    96→    int val = unk_00_08;
+    97→
+    98→    switch (val)
+    99→    {
+   100→        case 0:
+   101→        case 1:
+   102→            return false;
+   103→
+   104→        case 2:
+   105→        case 3:
+   106→        case 4:
+   107→        case 5:
+   108→        case 6:
+   109→        case 7:
+   110→        case 8:
+   111→            if (unk_00_02 != 0x14)
+   112→                return true;
+   113→
+   114→            return false;
+   115→    }
+   116→
+   117→    return false;
+   118→}
+   119→
+   120→u32 FieldPlot::method_0800A0A4() const
+   121→{
+   122→    int val = unk_00_08;
+   123→
+   124→    switch (val)
+   125→    {
+   126→        case 0:
+   127→        case 1:
+   128→        case 2:
+   129→        case 3:
+   130→        case 4:
+   131→        case 5:
+   132→        case 6:
+   133→        case 7:
+   134→            return 0;
+   135→
+   136→        case 8:
+   137→            switch (unk_00_02)
+   138→            {
+   139→                case 0x1B:
+   140→                case 0x1C:
+   141→                case 0x1D:
+   142→                case 0x1E:
+   143→                    return 0x3CC; // TODO: constant
+   144→
+   145→                case 0x23:
+   146→                case 0x24:
+   147→                case 0x25:
+   148→                case 0x26:
+   149→                    return 0x3CB; // TODO: constant
+   150→
+   151→                case 0x1F:
+   152→                case 0x20:
+   153→                case 0x21:
+   154→                case 0x22:
+   155→                    return 0x3CA; // TODO: constant
+   156→            }
+   157→
+   158→            return 0;
+   159→    }
+   160→
+   161→    return 0;
+   162→}
+   163→
+   164→void FieldPlot::method_0800A120(int arg_1)
+   165→{
+   166→    unk_00_00 = arg_1;
+   167→}
+   168→
+   169→void FieldPlot::method_0800A134(int id, int arg_2)
+   170→{
+   171→    unk_00_02 = id;
+   172→    unk_00_08 = arg_2;
+   173→    unk_00_11 = method_0800A014();
+   174→
+   175→    if (arg_2 == 8 && GetUnk0() != 3)
+   176→    {
+   177→        unk_00_00 = 0;
+   178→    }
+   179→}
+   180→
+   181→u32 FieldPlot::method_0800A190(bool arg_1)
+   182→{
+   183→    u32 result = 0;
+   184→
+   185→    u32 u0 = GetUnk0();
+   186→
+   187→    if (u0 == 0)
+   188→    {
+   189→        if (GetUnk8() == 0)
+   190→        {
+   191→            unk_00_00 = arg_1 ? 1 : 2;
+   192→            unk_00_08 = 0;
+   193→            result = 1;
+   194→        }
+   195→
+   196→        if (result == 1)
+   197→        {
+   198→            u32 r = rand() & 0xFF;
+   199→
+   200→            if (r < 10)
+   201→            {
+   202→                result = 2;
+   203→            }
+   204→            else if ((r -= 10) < 3)
+   205→            {
+   206→                result = 4;
+   207→            }
+   208→            else if ((r -= 3) < 5)
+   209→            {
+   210→                result = 3;
+   211→            }
+   212→        }
+   213→    }
+   214→    else if (u0 == 1 || u0 == 2)
+   215→    {
+   216→        switch (GetUnk8())
+   217→        {
+   218→            case 1:
+   219→                unk_00_08 = 0;
+   220→                result = 1;
+   221→                break;
+   222→
+   223→            case 7:
+   224→                unk_00_00 = arg_1 ? 1 : 2;
+   225→                unk_00_08 = 0;
+   226→                result = 1;
+   227→                break;
+   228→
+   229→            case 8:
+   230→                result = 0;
+   231→                break;
+   232→        }
+   233→    }
+   234→
+   235→    return result;
+   236→}
+   237→
+   238→u32 FieldPlot::method_0800A238(int arg_1)
+   239→{
+   240→    if (GetUnk8() == 0)
+   241→    {
+   242→        u32 u0 = GetUnk0();
+   243→
+   244→        if (u0 == 1 || u0 == 2)
+   245→            unk_00_00 = 0;
+   246→
+   247→        return 1;
+   248→    }
+   249→
+   250→    int r1, r4;
+   251→
+   252→    switch (unk_00_02)
+   253→    {
+   254→        default:
+   255→            return 0;
+   256→
+   257→        case 0x16:
+   258→            r1 = 0;
+   259→            r4 = 3;
+   260→            break;
+   261→
+   262→        case 0x18:
+   263→            r1 = 0;
+   264→            r4 = 5;
+   265→            break;
+   266→
+   267→        case 0x19:
+   268→            r1 = 0;
+   269→            r4 = 6;
+   270→            break;
+   271→
+   272→        case 0x1A:
+   273→            r1 = 3;
+   274→            r4 = 4;
+   275→            break;
+   276→
+   277→        case 0x1F:
+   278→        case 0x20:
+   279→        case 0x21:
+   280→        case 0x22:
+   281→            r1 = 1;
+   282→            r4 = 7;
+   283→            break;
+   284→
+   285→        case 0x23:
+   286→        case 0x24:
+   287→        case 0x25:
+   288→        case 0x26:
+   289→            r1 = 2;
+   290→            r4 = 8;
+   291→            break;
+   292→    }
+   293→
+   294→    // note: inline?
+   295→    if (arg_1 - r1 > 0)
+   296→    {
+   297→        arg_1 = arg_1 - r1;
+   298→
+   299→        if (arg_1 >= GetUnk11())
+   300→        {
+   301→            unk_00_11 = 0;
+   302→            unk_00_08 = 0;
+   303→
+   304→            if (GetUnk0() != 3)
+   305→                unk_00_00 = 0;
+   306→
+   307→            return r4;
+   308→        }
+   309→        else
+   310→        {
+   311→            unk_00_11 -= arg_1;
+   312→        }
+   313→    }
+   314→
+   315→    return 2;
+   316→}
+   317→
+   318→u32 FieldPlot::method_0800A33C(int arg_1)
+   319→{
+   320→    if (GetUnk8() == 0)
+   321→        return 0;
+   322→
+   323→    int r1, r5;
+   324→
+   325→    switch (GetUnk2())
+   326→    {
+   327→        default:
+   328→            return 0;
+   329→
+   330→        case 0x17:
+   331→            r1 = 0;
+   332→            r5 = 1;
+   333→            break;
+   334→
+   335→        case 0x1B:
+   336→        case 0x1C:
+   337→        case 0x1D:
+   338→        case 0x1E:
+   339→            r1 = 1;
+   340→            r5 = 2;
+   341→            break;
+   342→    }
+   343→
+   344→    // note: inline?
+   345→    if (arg_1 - r1 > 0)
+   346→    {
+   347→        arg_1 = arg_1 - r1;
+   348→
+   349→        if (arg_1 >= GetUnk11())
+   350→        {
+   351→            unk_00_11 = 0;
+   352→            unk_00_08 = 0;
+   353→
+   354→            if (GetUnk0() != 3)
+   355→                unk_00_00 = 0;
+   356→
+   357→            return r5;
+   358→        }
+   359→        else
+   360→        {
+   361→            unk_00_11 -= arg_1;
+   362→        }
+   363→    }
+   364→
+   365→    return 3;
+   366→}
+   367→
+   368→u32 FieldPlot::method_0800A3C8()
+   369→{
+   370→    if (GetUnk8() != 0)
+   371→    {
+   372→        if (GetUnk2() == 0x14)
+   373→        {
+   374→            if (GetUnk8() == 5)
+   375→            {
+   376→                unk_00_08 = 7;
+   377→                unk_00_0C = 0;
+   378→                return 1;
+   379→            }
+   380→        }
+   381→        else if (GetUnk2() != 0x15)
+   382→        {
+   383→            u32 u0 = GetUnk0();
+   384→
+   385→            if (u0 == 1 || u0 == 2)
+   386→            {
+   387→                if (GetUnk8() == 6 || GetUnk8() == 2 || GetUnk8() == 3 || GetUnk8() == 4 || GetUnk8() == 5)
+   388→                {
+   389→                    unk_00_08 = 0;
+   390→                    return 2;
+   391→                }
+   392→            }
+   393→        }
+   394→        else
+   395→        {
+   396→            unk_00_08 = 0;
+   397→            return 2;
+   398→        }
+   399→    }
+   400→
+   401→    return 0;
+   402→}
+   403→
+   404→u32 FieldPlot::method_0800A438()
+   405→{
+   406→    if (GetUnk0() == 1)
+   407→    {
+   408→        unk_00_00 = 2;
+   409→        return 1;
+   410→    }
+   411→
+   412→    return 0;
+   413→}
+   414→
+   415→void FieldPlot::method_0800A460(int arg_1)
+   416→{
+   417→    u32 u0 = GetUnk0();
+   418→
+   419→    if (u0 == 1 || u0 == 2)
+   420→    {
+   421→        if (GetUnk8() == 0)
+   422→        {
+   423→            unk_00_08 = 1;
+   424→            unk_00_02 = arg_1;
+   425→            unk_00_0C = 0;
+   426→        }
+   427→    }
+   428→}
+   429→
+   430→RucksackItem FieldPlot::method_0800A4A4()
+   431→{
+   432→    switch (GetUnk8())
+   433→    {
+   434→        case 5:
+   435→            switch (GetUnk2())
+   436→            {
+   437→                case 0x2:
+   438→                    unk_00_08 = 2;
+   439→                    unk_00_0C = 4;
+   440→                    break;
+   441→
+   442→                case 0x3:
+   443→                    unk_00_08 = 3;
+   444→                    unk_00_0C = 6;
+   445→                    break;
+   446→
+   447→                case 0x5:
+   448→                    unk_00_08 = 4;
+   449→                    unk_00_0C = 6;
+   450→                    break;
+   451→
+   452→                case 0x6:
+   453→                    unk_00_08 = 4;
+   454→                    unk_00_0C = 11;
+   455→                    break;
+   456→
+   457→                case 0x9:
+   458→                    unk_00_08 = 4;
+   459→                    unk_00_0C = 15;
+   460→                    break;
+   461→
+   462→                case 0xA:
+   463→                    unk_00_08 = 3;
+   464→                    unk_00_0C = 6;
+   465→                    break;
+   466→
+   467→                case 0xC:
+   468→                    unk_00_08 = 2;
+   469→                    unk_00_0C = 3;
+   470→                    break;
+   471→
+   472→                case 0xE:
+   473→                    unk_00_08 = 4;
+   474→                    unk_00_0C = 5;
+   475→                    break;
+   476→
+   477→                case 0x14:
+   478→                    return RucksackItem();
+   479→
+   480→                default:
+   481→                    unk_00_08 = 0;
+   482→                    unk_00_0C = 0;
+   483→                    break;
+   484→            }
+   485→
+   486→            break;
+   487→
+   488→        case 8:
+   489→            if (gUnk_080E93F8[unk_00_02].unk_0A != 0xFF)
+   490→            {
+   491→                unk_00_08 = 0;
+   492→            }
+   493→
+   494→            break;
+   495→
+   496→        default:
+   497→            return RucksackItem();
+   498→    }
+   499→
+   500→    fu16 id = gUnk_080E93F8[GetUnk2()].unk_0A;
+   501→
+   502→    if (id == 0xFF)
+   503→        return RucksackItem();
+   504→
+   505→    if (GetUnk2() < 0xF)
+   506→        return RucksackItem(Food(id));
+   507→    else
+   508→        return RucksackItem(Article(id));
+   509→}
+   510→
+   511→bool FieldPlot::method_0800A6C8(Article const & article) const
+   512→{
+   513→    if (GetUnk8() == 0)
+   514→    {
+   515→        switch (article.GetId())
+   516→        {
+   517→            case ARTICLE_STONES:
+   518→            case ARTICLE_BRANCHES:
+   519→            case ARTICLE_LUMBER:
+   520→            case ARTICLE_GOLDEN_LUMBER:
+   521→                return true;
+   522→        }
+   523→    }
+   524→
+   525→    return false;
+   526→}
+   527→
+   528→void FieldPlot::method_0800A6F4(Article const & article)
+   529→{
+   530→    if (method_0800A6C8(article))
+   531→    {
+   532→        switch (article.GetId())
+   533→        {
+   534→            case ARTICLE_STONES:
+   535→                unk_00_02 = 0x16;
+   536→                break;
+   537→
+   538→            case ARTICLE_LUMBER:
+   539→                unk_00_02 = 0x18;
+   540→                break;
+   541→
+   542→            case ARTICLE_GOLDEN_LUMBER:
+   543→                unk_00_02 = 0x1A;
+   544→                break;
+   545→
+   546→            case ARTICLE_BRANCHES:
+   547→                unk_00_02 = 0x17;
+   548→                break;
+   549→
+   550→            default:
+   551→                return;
+   552→        }
+   553→
+   554→        unk_00_08 = 8;
+   555→
+   556→        if (GetUnk0() != 3)
+   557→            unk_00_00 = 0;
+   558→
+   559→        unk_00_11 = method_0800A014();
+   560→    }
+   561→}
+   562→
+   563→bool FieldPlot::method_0800A78C() const
+   564→{
+   565→    if (GetUnk8() != 0)
+   566→    {
+   567→        switch (GetUnk2())
+   568→        {
+   569→            case 0x1B:
+   570→            case 0x1C:
+   571→            case 0x1D:
+   572→            case 0x1E:
+   573→            case 0x1F:
+   574→            case 0x20:
+   575→            case 0x21:
+   576→            case 0x22:
+   577→            case 0x23:
+   578→            case 0x24:
+   579→            case 0x25:
+   580→            case 0x26:
+   581→                return true;
+   582→
+   583→            default:
+   584→                return false;
+   585→        }
+   586→    }
+   587→
+   588→    return false;
+   589→}
+   590→
+   591→void FieldPlot::DayUpdate(int weather, GameDate const & date)
+   592→{
+   593→    if (GetUnk8() == 1)
+   594→    {
+   595→        switch (GetUnk2())
+   596→        {
+   597→            case 0x00:
+   598→            case 0x01:
+   599→            case 0x02:
+   600→            case 0x03:
+   601→            case 0x04:
+   602→            case 0x0F:
+   603→            case 0x13:
+   604→                if (date.season != 0)
+   605→                    unk_00_08 = 0;
+   606→
+   607→                break;
+   608→
+   609→            case 0x05:
+   610→            case 0x06:
+   611→            case 0x07:
+   612→            case 0x08:
+   613→            case 0x09:
+   614→            case 0x10:
+   615→                if (date.season != 1)
+   616→                    unk_00_08 = 0;
+   617→
+   618→                break;
+   619→
+   620→            case 0x0A:
+   621→            case 0x0B:
+   622→            case 0x0C:
+   623→            case 0x0D:
+   624→            case 0x0E:
+   625→            case 0x11:
+   626→            case 0x12:
+   627→                if (date.season != 2)
+   628→                    unk_00_08 = 0;
+   629→
+   630→                break;
+   631→        }
+   632→    }
+   633→
+   634→    if (GetUnk8() != 0)
+   635→    {
+   636→        switch (GetUnk2())
+   637→        {
+   638→            case 0x00:
+   639→            case 0x01:
+   640→            case 0x02:
+   641→            case 0x03:
+   642→            case 0x04:
+   643→            case 0x0F:
+   644→            case 0x13:
+   645→            case 0x05:
+   646→            case 0x06:
+   647→            case 0x07:
+   648→            case 0x08:
+   649→            case 0x09:
+   650→            case 0x10:
+   651→            case 0x0A:
+   652→            case 0x0B:
+   653→            case 0x0C:
+   654→            case 0x0D:
+   655→            case 0x0E:
+   656→            case 0x11:
+   657→            case 0x12:
+   658→                switch (GetUnk8())
+   659→                {
+   660→                    case 4:
+   661→                    case 3:
+   662→                    case 2:
+   663→                    case 1:
+   664→                        if (GetUnk0() == 2)
+   665→                        {
+   666→                            unk_00_0C = unk_00_0C + 1;
+   667→
+   668→                            int r3 = GetUnk8();
+   669→
+   670→                            if (r3 != gUnk_080E8D14[unk_00_02][unk_00_0C])
+   671→                            {
+   672→                                unk_00_08 = gUnk_080E8D14[unk_00_02][unk_00_0C];
+   673→                            }
+   674→                        }
+   675→
+   676→                        break;
+   677→
+   678→                    case 5:
+   679→                        break;
+   680→                }
+   681→
+   682→                break;
+   683→
+   684→            case 0x14:
+   685→                if (date.season != 3 && GetUnk8() != 5)
+   686→                {
+   687→                    unk_00_0C = unk_00_0C + 1;
+   688→
+   689→                    int r3 = GetUnk8();
+   690→
+   691→                    if (r3 == 7)
+   692→                        r3 = 1;
+   693→
+   694→                    if (r3 != gUnk_080E8D14[unk_00_02][unk_00_0C])
+   695→                    {
+   696→                        unk_00_08 = gUnk_080E8D14[unk_00_02][unk_00_0C];
+   697→                    }
+   698→                }
+   699→
+   700→                break;
+   701→
+   702→            case 0x15:
+   703→            case 0x16:
+   704→            case 0x17:
+   705→            case 0x18:
+   706→            case 0x19:
+   707→            case 0x1A:
+   708→            case 0x1B:
+   709→            case 0x1C:
+   710→            case 0x1D:
+   711→            case 0x1E:
+   712→            case 0x1F:
+   713→            case 0x20:
+   714→            case 0x21:
+   715→            case 0x22:
+   716→            case 0x23:
+   717→            case 0x24:
+   718→            case 0x25:
+   719→            case 0x26:
+   720→                break;
+   721→        }
+   722→    }
+   723→
+   724→    if (GetUnk0() == 2)
+   725→    {
+   726→        unk_00_00 = 1;
+   727→    }
+   728→
+   729→    Unk_080E8CC4 const * unk;
+   730→
+   731→    switch (weather)
+   732→    {
+   733→        case 0:
+   734→        case 1:
+   735→        case 2:
+   736→        default:
+   737→            unk = &gUnk_080E8CC4[date.season][weather == 0];
+   738→            break;
+   739→
+   740→        case 3:
+   741→            unk = &gUnk_080E8D04;
+   742→            break;
+   743→
+   744→        case 4:
+   745→            unk = &gUnk_080E8D0C;
+   746→            break;
+   747→    }
+   748→
+   749→    if (GetUnk8() != 0)
+   750→    {
+   751→        if (GetUnk8() == 1)
+   752→        {
+   753→            u32 r1 = (rand() >> 3) & 0xFF;
+   754→
+   755→            if (r1 < unk->unk_07)
+   756→                unk_00_08 = 0;
+   757→        }
+   758→        else if (GetUnk2() == 0x18)
+   759→        {
+   760→            u32 r1 = (rand() >> 3) & 0xFF;
+   761→
+   762→            if (r1 < unk->unk_00)
+   763→                method_0800A134(0x19, 8);
+   764→        }
+   765→    }
+   766→    else if (GetUnk0() == 0 || GetUnk0() == 3)
+   767→    {
+   768→        int r1 = (rand() >> 3) & 0xFF;
+   769→
+   770→        if (r1 < unk->unk_04)
+   771→            method_0800A134(0x15, 8);
+   772→        else if (r1 < unk->unk_05 + unk->unk_04)
+   773→            method_0800A134(0x16, 8);
+   774→        else if (r1 < unk->unk_06 + unk->unk_05 + unk->unk_04)
+   775→            method_0800A134(0x17, 8);
+   776→    }
+   777→    else if (GetUnk0() == 1)
+   778→    {
+   779→        int r1 = (rand() >> 3) & 0xFF;
+   780→
+   781→        if (r1 < unk->unk_01)
+   782→            method_0800A120(0);
+   783→        else if (r1 < unk->unk_02 + unk->unk_01)
+   784→            method_0800A134(0x15, 8);
+   785→        else if (r1 < unk->unk_03 + unk->unk_02 + unk->unk_01)
+   786→            method_0800A134(0x16, 8);
+   787→    }
+   788→
+   789→    if (weather == 0)
+   790→    {
+   791→        if (GetUnk0() == 2)
+   792→            method_0800A120(1);
+   793→    }
+   794→    else
+   795→    {
+   796→        if (GetUnk0() == 1)
+   797→            method_0800A120(2);
+   798→    }
+   799→}
+   800→
+   801→void FieldPlot::method_0800AB08(Season season)
+   802→{
+   803→    switch (season)
+   804→    {
+   805→        case 0:
+   806→            method_0800A120(0);
+   807→
+   808→            if (GetUnk8() != 0)
+   809→            {
+   810→                switch (unk_00_02)
+   811→                {
+   812→                    case 0x14:
+   813→                        unk_00_08 = 7;
+   814→                        unk_00_00 = 1;
+   815→                        unk_00_0C = 0;
+   816→                        break;
+   817→
+   818→                    case 0x00:
+   819→                    case 0x01:
+   820→                    case 0x02:
+   821→                    case 0x03:
+   822→                    case 0x04:
+   823→                    case 0x05:
+   824→                    case 0x06:
+   825→                    case 0x07:
+   826→                    case 0x08:
+   827→                    case 0x09:
+   828→                    case 0x0A:
+   829→                    case 0x0B:
+   830→                    case 0x0C:
+   831→                    case 0x0D:
+   832→                    case 0x0E:
+   833→                    case 0x0F:
+   834→                    case 0x10:
+   835→                    case 0x11:
+   836→                    case 0x12:
+   837→                    case 0x13:
+   838→                    case 0x15:
+   839→                        unk_00_08 = 0;
+   840→                        break;
+   841→
+   842→                    case 0x16:
+   843→                    case 0x17:
+   844→                    case 0x18:
+   845→                    case 0x19:
+   846→                    case 0x1A:
+   847→                    case 0x1B:
+   848→                    case 0x1C:
+   849→                    case 0x1D:
+   850→                    case 0x1E:
+   851→                    case 0x1F:
+   852→                    case 0x20:
+   853→                    case 0x21:
+   854→                    case 0x22:
+   855→                    case 0x23:
+   856→                    case 0x24:
+   857→                    case 0x25:
+   858→                    case 0x26:
+   859→                        break;
+   860→                }
+   861→            }
+   862→
+   863→            if (unk_00_00 == 0 && unk_00_08 == 0)
+   864→            {
+   865→                u32 r0 = (rand() >> 3) & 0xFF;
+   866→
+   867→                if (r0 < 10)
+   868→                    method_0800A134(0x15, 8);
+   869→            }
+   870→
+   871→            break;
+   872→
+   873→        case 1:
+   874→            if (GetUnk8() != 0)
+   875→            {
+   876→                switch (unk_00_02)
+   877→                {
+   878→                    case 0x00:
+   879→                    case 0x01:
+   880→                    case 0x02:
+   881→                    case 0x03:
+   882→                    case 0x04:
+   883→                    case 0x0F:
+   884→                    case 0x13:
+   885→                        if (GetUnk8() == 1)
+   886→                            unk_00_08 = 0;
+   887→                        else
+   888→                            unk_00_08 = 6;
+   889→
+   890→                        unk_00_00 = 1;
+   891→
+   892→                        break;
+   893→
+   894→                    case 0x05:
+   895→                    case 0x06:
+   896→                    case 0x07:
+   897→                    case 0x08:
+   898→                    case 0x09:
+   899→                    case 0x0A:
+   900→                    case 0x0B:
+   901→                    case 0x0C:
+   902→                    case 0x0D:
+   903→                    case 0x0E:
+   904→                    case 0x10:
+   905→                    case 0x11:
+   906→                    case 0x12:
+   907→                        unk_00_08 = 0;
+   908→                        unk_00_00 = 1;
+   909→                        break;
+   910→
+   911→                    case 0x14:
+   912→                    case 0x15:
+   913→                    case 0x16:
+   914→                    case 0x17:
+   915→                    case 0x18:
+   916→                    case 0x19:
+   917→                    case 0x1A:
+   918→                    case 0x1B:
+   919→                    case 0x1C:
+   920→                    case 0x1D:
+   921→                    case 0x1E:
+   922→                    case 0x1F:
+   923→                    case 0x20:
+   924→                    case 0x21:
+   925→                    case 0x22:
+   926→                    case 0x23:
+   927→                    case 0x24:
+   928→                    case 0x25:
+   929→                    case 0x26:
+   930→                        break;
+   931→                }
+   932→            }
+   933→
+   934→            break;
+   935→
+   936→        case 2:
+   937→            if (GetUnk8() != 0)
+   938→            {
+   939→                switch (unk_00_02)
+   940→                {
+   941→                    case 0x05:
+   942→                    case 0x06:
+   943→                    case 0x07:
+   944→                    case 0x08:
+   945→                    case 0x09:
+   946→                    case 0x10:
+   947→                        if (GetUnk8() == 1)
+   948→                            unk_00_08 = 0;
+   949→                        else
+   950→                            unk_00_08 = 6;
+   951→
+   952→                        unk_00_00 = 1;
+   953→                        break;
+   954→
+   955→                    case 0x00:
+   956→                    case 0x01:
+   957→                    case 0x02:
+   958→                    case 0x03:
+   959→                    case 0x04:
+   960→                    case 0x0F:
+   961→                    case 0x0A:
+   962→                    case 0x0B:
+   963→                    case 0x0C:
+   964→                    case 0x0D:
+   965→                    case 0x0E:
+   966→                    case 0x11:
+   967→                    case 0x12:
+   968→                    case 0x13:
+   969→                        unk_00_08 = 0;
+   970→                        unk_00_00 = 1;
+   971→                        break;
+   972→
+   973→                    case 0x14:
+   974→                    case 0x15:
+   975→                    case 0x16:
+   976→                    case 0x17:
+   977→                    case 0x18:
+   978→                    case 0x19:
+   979→                    case 0x1A:
+   980→                    case 0x1B:
+   981→                    case 0x1C:
+   982→                    case 0x1D:
+   983→                    case 0x1E:
+   984→                    case 0x1F:
+   985→                    case 0x20:
+   986→                    case 0x21:
+   987→                    case 0x22:
+   988→                    case 0x23:
+   989→                    case 0x24:
+   990→                    case 0x25:
+   991→                    case 0x26:
+   992→                        break;
+   993→                }
+   994→            }
+   995→
+   996→            break;
+   997→
+   998→        case 3:
+   999→            unk_00_00 = 3;
+  1000→
+  1001→            if (GetUnk8() != 0)
+  1002→            {
+  1003→                switch (unk_00_02)
+  1004→                {
+  1005→                    case 0x14:
+  1006→                        unk_00_08 = 7;
+  1007→                        unk_00_0C = 0;
+  1008→                        break;
+  1009→
+  1010→                        if (GetUnk8() != 1)
+  1011→                        {
+  1012→                            unk_00_08 = 6;
+  1013→                            unk_00_00 = 1;
+  1014→                        }
+  1015→                        else
+  1016→                        {
+  1017→                            unk_00_08 = 0;
+  1018→                            unk_00_00 = 1;
+  1019→                        }
+  1020→
+  1021→                        break;
+  1022→
+  1023→                    case 0x00:
+  1024→                    case 0x01:
+  1025→                    case 0x02:
+  1026→                    case 0x03:
+  1027→                    case 0x04:
+  1028→                    case 0x0F:
+  1029→                    case 0x05:
+  1030→                    case 0x06:
+  1031→                    case 0x07:
+  1032→                    case 0x08:
+  1033→                    case 0x09:
+  1034→                    case 0x0A:
+  1035→                    case 0x0B:
+  1036→                    case 0x0C:
+  1037→                    case 0x0D:
+  1038→                    case 0x0E:
+  1039→                    case 0x10:
+  1040→                    case 0x11:
+  1041→                    case 0x12:
+  1042→                    case 0x13:
+  1043→                    case 0x15:
+  1044→                        unk_00_08 = 0;
+  1045→                        break;
+  1046→
+  1047→                    case 0x16:
+  1048→                    case 0x17:
+  1049→                    case 0x18:
+  1050→                    case 0x19:
+  1051→                    case 0x1A:
+  1052→                    case 0x1B:
+  1053→                    case 0x1C:
+  1054→                    case 0x1D:
+  1055→                    case 0x1E:
+  1056→                    case 0x1F:
+  1057→                    case 0x20:
+  1058→                    case 0x21:
+  1059→                    case 0x22:
+  1060→                    case 0x23:
+  1061→                    case 0x24:
+  1062→                    case 0x25:
+  1063→                    case 0x26:
+  1064→                        break;
+  1065→                }
+  1066→            }
+  1067→
+  1068→            break;
+  1069→    }
+  1070→}
+  1071→
+  1072→void const * FieldPlot::method_0800AF20() const
+  1073→{
+  1074→    switch (GetUnk0_2())
+  1075→    {
+  1076→        case 0:
+  1077→            return gUnk_086D6518;
+  1078→
+  1079→        case 1:
+  1080→            return gUnk_086D6520;
+  1081→
+  1082→        case 2:
+  1083→            return gUnk_086D6528;
+  1084→
+  1085→        case 3:
+  1086→            return nullptr;
+  1087→
+  1088→        default:
+  1089→            return nullptr;
+  1090→    }
+  1091→}
+  1092→
+  1093→Unk_Something const * FieldPlot::method_0800AF5C(FieldPlot const * arg_1, FieldPlot const * arg_2) const
+  1094→{
+  1095→    Unk_Something const * ip = gUnk_080E93F8[GetUnk2()].unk_00;
+  1096→    fu8 r4 = UINT8_MAX;
+  1097→
+  1098→    if (GetUnk8() == 0)
+  1099→        return &gUnk_086D6458;
+  1100→
+  1101→    if (GetUnk8() == 1)
+  1102→        return &gUnk_086D6608;
+  1103→
+  1104→    if (GetUnk2() != 0x14)
+  1105→    {
+  1106→        switch (GetUnk8())
+  1107→        {
+  1108→            case 2:
+  1109→                r4 = gUnk_080E93F8[GetUnk2()].unk_04;
+  1110→                break;
+  1111→
+  1112→            case 3:
+  1113→                r4 = gUnk_080E93F8[GetUnk2()].unk_05;
+  1114→                break;
+  1115→
+  1116→            case 4:
+  1117→                r4 = gUnk_080E93F8[GetUnk2()].unk_06;
+  1118→                break;
+  1119→
+  1120→            case 5:
+  1121→                r4 = gUnk_080E93F8[GetUnk2()].unk_07;
+  1122→                break;
+  1123→
+  1124→            case 6:
+  1125→                r4 = gUnk_080E93F8[GetUnk2()].unk_08;
+  1126→                break;
+  1127→
+  1128→            case 8:
+  1129→                if (GetUnk0() != 3)
+  1130→                    r4 = 0;
+  1131→                else
+  1132→                    r4 = 1;
+  1133→
+  1134→                break;
+  1135→        }
+  1136→    }
+  1137→    else if (GetUnk8() == 0x07)
+  1138→    {
+  1139→        r4 = 0x0C;
+  1140→    }
+  1141→    else
+  1142→    {
+  1143→        switch (GetUnk8())
+  1144→        {
+  1145→            case 0x03:
+  1146→                r4 = 0;
+  1147→                break;
+  1148→
+  1149→            case 0x04:
+  1150→                r4 = 4;
+  1151→                break;
+  1152→
+  1153→            case 0x05:
+  1154→                r4 = 8;
+  1155→                break;
+  1156→        }
+  1157→
+  1158→        if ((arg_1 == nullptr || arg_1->GetUnk2() != 0x14 || arg_1->GetUnk8() == 7 || arg_1->GetUnk8() < GetUnk8()))
+  1159→        {
+  1160→            if (!(arg_2 == nullptr || arg_2->GetUnk2() != 0x14 || arg_2->GetUnk8() == 7 || arg_2->GetUnk8() < GetUnk8()))
+  1161→            {
+  1162→                r4 = r4 + 1;
+  1163→            }
+  1164→        }
+  1165→        else
+  1166→        {
+  1167→            if (arg_2 == nullptr || arg_2->GetUnk2() != 0x14 || arg_2->GetUnk8() == 7 || arg_2->GetUnk8() < GetUnk8())
+  1168→            {
+  1169→                r4 = r4 + 2;
+  1170→            }
+  1171→            else
+  1172→            {
+  1173→                r4 = r4 + 3;
+  1174→            }
+  1175→        }
+  1176→    }
+  1177→
+  1178→    return ip + r4;
+  1179→}
+  1180→

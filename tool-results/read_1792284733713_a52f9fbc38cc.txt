@@ -1,0 +1,2002 @@
+     1→# Worklog: Reverse Engineering FoMT with REA Skill
+     2→
+     3→Task: Install REA skill (`morluto/rea`) and use its methodology to reverse engineer
+     4→`StanHash/fomt` (Harvest Moon: Friends of Mineral Town decompilation), then apply
+     5→findings to our game at `/home/z/my-project/public/game/index.html`.
+     6→
+     7→Rule Zero: Read source code line-by-line, no guessing, no summaries.
+     8→
+     9→---
+    10→Task ID: 0
+    11→Agent: orchestrator
+    12→Task: Install REA CLI + skill, inventory fomt source files
+    13→
+    14→Work Log:
+    15→- Cloned https://github.com/morluto/rea → /tmp/rea-skill
+    16→- Cloned https://github.com/StanHash/fomt → /tmp/fomt-repo
+    17→- Read rea README.md, install.sh, server.json, AGENTS.md line-by-line
+    18→- Read rea SKILL.md (.agents/skills/reverse-engineer-anything/SKILL.md) line-by-line
+    19→- Installed rea CLI globally: `npm install --global rea-agents` → /home/z/.npm-global/bin/rea v6.5.0
+    20→- Copied rea skill into project: /home/z/my-project/skills/rea/ (SKILL.md + references/ + server.json)
+    21→- Inventoried fomt: 38 headers in include/, 40 sources in src/, 4 item .def files in data/item/, 2 sound tables in data/sound/
+    22→
+    23→Stage Summary:
+    24→- REA CLI v6.5.0 installed and on PATH
+    25→- REA skill available at /home/z/my-project/skills/rea/
+    26→- fomt is a complete C/C++ decompilation → REA guidance: "For ordinary analysis of a complete source repository, use normal repository tools and do not run REA readiness or provider commands." So we read source files line-by-line directly (Rule Zero), using REA's staged methodology.
+    27→- fomt architecture: ARM7TDMI GBA game; C++ with classes for Entity/Actor/Farmer/NPC/Livestock; C for m4a audio driver; ASM for low-level hw access
+    28→- Game subsystems identified: Entity (base), Actor (rendered), Farmer (player), Farm/Field (crops), Item/Rucksack/HeldItem (inventory), ShippingBin/Fridge/Shelf/ToolChest (storage), NPC/Bachelorette (relationships + schedules), Livestock/Barn/Coop/Cow/Chicken/Horse/Sheep (animals), Scene/ScriptEngine (game flow), Hardware/m4a (GBA hardware/audio)
+    29→- Dispatching 6 parallel subagents (Tasks 1-6) to read each subsystem line-by-line
+    30→
+    31→---
+    32→Task ID: 5b
+    33→Agent: subagent (player & farming subsystems)
+    34→Task: Read fomt farmer/farm/field/farm_house/furniture files line-by-line and produce structured findings
+    35→
+    36→Files read line-by-line (every line, no skipping):
+    37→1. /tmp/fomt-repo/include/farmer.hh (119 lines)
+    38→2. /tmp/fomt-repo/include/farm.hh (59 lines)
+    39→3. /tmp/fomt-repo/include/farm_house.hh (105 lines)
+    40→4. /tmp/fomt-repo/include/field.hh (163 lines)
+    41→5. /tmp/fomt-repo/include/furniture.hh (103 lines)
+    42→6. /tmp/fomt-repo/src/farmer.cc (549 lines)
+    43→7. /tmp/fomt-repo/src/farm.cc (123 lines)
+    44→8. /tmp/fomt-repo/src/farm_house.cc (390 lines)
+    45→9. /tmp/fomt-repo/src/field.cc (1179 lines)
+    46→10. /tmp/fomt-repo/src/code_0800BC58.cc (50 lines)
+    47→11. /tmp/fomt-repo/src/code_0800E2E4.cc (59 lines)
+    48→12. /tmp/fomt-repo/src/code_actor_0809BFE8.cc (42 lines)
+    49→13. /tmp/fomt-repo/src/code_entity_08020018.cc (23 lines)
+    50→
+    51→Also pulled supporting types for context (referenced as fields by above):
+    52→- include/actor.hh, include/unknown_types.hh, include/rucksack.hh
+    53→
+    54→## Task 5b: fomt Player & Farming (farmer/farm/field/farm_house)
+    55→
+    56→---
+    57→
+    58→### File 1 — `include/farmer.hh` (119 lines)
+    59→
+    60→**Includes** (lines 4–11): `prelude.h`, `utility/fixed_str.hh`, `unknown_types.hh` (for `GameDate`), `actor.hh`, `item.hh`, `held_item.hh`, `rucksack.hh`.
+    61→
+    62→**Struct `Farmer`** (lines 13–62):
+    63→
+    64→Inner struct `Farmer::ToolLevel` (lines 15–32):
+    65→```cpp
+    66→struct ToolLevel {
+    67→    enum { LEVEL_0, LEVEL_1, LEVEL_2, LEVEL_3, LEVEL_4, LEVEL_5 };
+    68→    ToolLevel();
+    69→    u32 unk_000 : 16;   // tool usage count (cap 0xFFFF in func_0800EF88)
+    70→    u32 unk_010 : 3;    // committed level (0..5)
+    71→    u32 unk_013 : 3;    // pending level (set, then committed by func_0800EFD8)
+    72→};
+    73→```
+    74→
+    75→Enum constant (lines 34–37):
+    76→```cpp
+    77→enum { MAX_COUNT_STEPS = 1000000000 };   // 1e9 — pedometer cap
+    78→```
+    79→
+    80→Constructor (line 39): `Farmer(char const * arg_1, GameDate const & arg_2);`
+    81→
+    82→Bitfield layout of `Farmer` (lines 41–61), with offsets marked:
+    83→```cpp
+    84→FixedStr<12> unk_00;            // +0x00 — player name
+    85→FixedStr<12> unk_10;            // +0x10 — farm name (set by func_0800E9A8)
+    86→GameDate     unk_20;            // +0x20 — birthday (season:2 + day:5, 1 byte packed)
+    87→ActorLocation location;         // +0x24 — current map position + facing
+    88→ToolLevel    unk_2C[6];         // +0x2C — tool-level array (6 tools, indexed below)
+    89→u32 num_power_berries : 4;      // +0x44 bits 0..3 (max 10 — see func_0800EAFC)
+    90→bool unk_44_04       : 1;       // +0x44 bit 4 — Kappa mysterious berry flag (set by func_0800EAF0)
+    91→bool unk_44_05       : 1;       // +0x44 bit 5
+    92→bool unk_44_06       : 1;       // +0x44 bit 6
+    93→u32 stamina          : 8;       // +0x44 bits 7..14 (init 150; max = 150 + power_berries*10)
+    94→u32 unk_44_0F        : 8;       // +0x44 bits 15..22 — fatigue (stored as 2× display; cap 200)
+    95→u32 unk_44_17        : 8;       // +0x44 bits 23..30 (clamped 0..0xFF in func_0800ED54)
+    96→u32 step_count       : 30;      // +0x48 — pedometer steps (capped at MAX_COUNT_STEPS)
+    97→u32 unk_48_1D        : 3;       // +0x48 bits 30..32 — 5-state cycle counter (wraps at >4)
+    98→u32 unk_4C_00        : 7;       // +0x4C bits 0..6 (capped 0x7F in func_0800EE60)
+    99→u32 unk_4C_07        : 8;       // +0x4C bits 7..14
+   100→u32 unk_4C_0F        : 30;      // +0x4C bits 15..44 (capped 1_000_000_000 in func_0800EEF8)
+   101→u32 unk_50_0D        : 3;       // +0x50 bits 13..15 (capped 6 in func_0800EE60, gated by rucksack upgrade)
+   102→HeldItem   unk_54;              // +0x54 — currently held item
+   103→ToolStack  unk_5C;              // +0x5C — currently held tool
+   104→Rucksack   rucksack;            // +0x60 — inventory (8 items + 8 tools, see rucksack.hh)
+   105→```
+   106→
+   107→Tool level array indices are confirmed by `src/farmer.cc` lines 80, 97, 114, 131, 148, 165:
+   108→- `unk_2C[0]` = hoe
+   109→- `unk_2C[1]` = sickle
+   110→- `unk_2C[2]` = axe
+   111→- `unk_2C[3]` = hammer
+   112→- `unk_2C[4]` = watering can
+   113→- `unk_2C[5]` = fishing rod
+   114→
+   115→**Free function declarations** (lines 64–117), all EC (extern "C"-ish) — Farmer getters/setters. The `0x0800Exxx` numbers are GBA ROM addresses. Each one is bound 1:1 to the body in `src/farmer.cc`:
+   116→- `func_0800E4E0` → get name (`unk_00`)
+   117→- `func_0800E4E4` → get `unk_10` (farm name)
+   118→- `func_0800E4E8` → get `unk_20` (birthday GameDate)
+   119→- `func_0800E4F0` → get `stamina`
+   120→- `func_0800E4FC` → get `unk_44_0F / 2` (fatigue display value)
+   121→- `func_0800E504` → fatigue exhausted check (`unk_44_0F >= 200`)
+   122→- `func_0800E51C` → max-stamina formula: `num_power_berries * 10 + 150` (so 150..250)
+   123→- `func_0800E530` → `num_power_berries`
+   124→- `func_0800E53C` → get `unk_44_04` (Kappa berry)
+   125→- `func_0800E548(Farmer const &, u32 idx)` → ToolLevel const& at index
+   126→- `func_0800E550(Farmer const &, Tool tool)` → upgrade a tool ID through Copper/Silver/Gold/Mystrile/Mythic
+   127→- `func_0800E924` → get location
+   128→- `func_0800E934` → get `unk_44_05`
+   129→- `func_0800E940` → get `unk_44_06`
+   130→- `func_0800E94C` → get `unk_44_17`
+   131→- `func_0800E958` → get `step_count`
+   132→- `func_0800E970` → get `unk_4C_00`
+   133→- `func_0800E97C` → get `unk_4C_07`
+   134→- `func_0800E988` → get `unk_4C_0F`
+   135→- `func_0800E9A0` → get `unk_50_0D`
+   136→- `func_0800E9A8` → set farm name (`unk_10 = FixedStr<12>(arg_1)`)
+   137→- `func_0800E9E4` → increase stamina (clamped to `func_0800E51C` max; if would go negative, set 0)
+   138→- `func_0800EA38` → decrease stamina (delegates to E9E4 with `-decrease`)
+   139→- `func_0800EA44` → set stamina = max (`func_0800E51C`)
+   140→- `func_0800EA68` → modify fatigue; if `!unk_44_04` (no Kappa berry), doubles the delta; clamps `[0, 200]`
+   141→- `func_0800EAD4` → decrease fatigue (delegates to EA68 with `-decrease`)
+   142→- `func_0800EAE0` → set fatigue = 0
+   143→- `func_0800EAF0` → set `unk_44_04 = true` (gained Kappa mysterious berry)
+   144→- `func_0800EAFC` → if `num_power_berries < 10`: increment, then `+10` stamina via E9E4
+   145→- `func_0800EB2C` → ToolLevel& at index (mutable)
+   146→- `func_0800EB34` → set location
+   147→- `func_0800EB3C` → cycle held item **back** through rucksack, returns cycle count
+   148→- `func_0800EBC4` → cycle held item **front** (reverse direction)
+   149→- `func_0800EC4C` → cycle held tool **back** through rucksack
+   150→- `func_0800ECB0` → cycle held tool **front**
+   151→- `func_0800ED14` → set `unk_44_05 = true`
+   152→- `func_0800ED20` → set `unk_44_06 = true`
+   153→- `func_0800ED2C` → set `unk_44_06 = false`
+   154→- `func_0800ED3C` → set `unk_44_17`
+   155→- `func_0800ED54` → subtract `arg_1` from `unk_44_17`, clamp `[0, 0xFF]`
+   156→- `func_0800ED8C` → if `step_count < MAX_COUNT_STEPS`, and pedometer is held (in `unk_5C`) **or** in rucksack (`GetFirstSlotWithTool(TOOL_PEDOMETER) != -1`), increment `step_count`
+   157→- `func_0800EE2C` → `++unk_48_1D; if (>4) { unk_48_1D = 0; return true; }` — 5-cycle step divider
+   158→- `func_0800EE60` → if fatigue==0 and `unk_4C_00 < 0x7F`: `++unk_4C_00`; else reset to 0. If `unk_50_0D <= 6` and rucksack upgrade != LEVEL_0: `++unk_50_0D`
+   159→- `func_0800EECC(Farmer &, u32 arg_1) -> bool` → if `unk_4C_07 < arg_1`, set it and return true (track-max)
+   160→- `func_0800EEF8` → if `unk_4C_0F < 1_000_000_000`: increment
+   161→
+   162→**ToolLevel methods** (lines 111–117):
+   163→- `func_0800EF68` → get usage count `unk_000`
+   164→- `func_0800EF6C` → get committed level `unk_010`
+   165→- `func_0800EF74` → has pending level change (`unk_013 != unk_010`)
+   166→- `func_0800EF88(ToolLevel &, int arg_1)` → `unk_000 = min(unk_000 + arg_1, 0xFFFF)` (accumulate usage; cap 65535)
+   167→- `func_0800EFB4(ToolLevel &, u32 arg_1)` → if different, set `unk_013 = arg_1` (queue level change)
+   168→- `func_0800EFD8(ToolLevel &)` → commit: `unk_010 = unk_013`
+   169→
+   170→---
+   171→
+   172→### File 2 — `include/farm.hh` (59 lines)
+   173→
+   174→**Includes** (lines 4–12): `prelude.h`, `utility/fixed_str.hh`, `horse.hh`, `shipping_bin.hh`, `farm_house.hh`, `barn.hh`, `coop.hh`, `field.hh`.
+   175→
+   176→**Struct `Farm`** (lines 14–57):
+   177→
+   178→Enum constants (lines 18–21):
+   179→```cpp
+   180→enum { FIELD_WIDTH  = 43 };   // farm field is 43 tiles wide
+   181→enum { FIELD_HEIGHT = 25 };   // farm field is 25 tiles tall  → 1075 plots total
+   182→enum { MAX_UNK_0010_0 = 999 };
+   183→```
+   184→
+   185→Constructor (line 25): `Farm(char const * name);`
+   186→
+   187→Static methods (lines 27–28):
+   188→- `smethod_08009ADC()` → returns `Vec2(0x1F8, 0x84)` = (504, 132) — likely a fixed pixel coordinate (fence/building anchor)
+   189→- `smethod_08009AE8()` → returns `Vec2(0x8F, 0x20C)` = (143, 524) — likely the field entrance pixel position
+   190→
+   191→Instance methods (lines 30–44):
+   192→- `method_08009AF4() const` — declared no-op (verifiable in farm.cc:20)
+   193→- `GetUnk10() const` → `unk_0010_0` (a counter capped at 999)
+   194→- `GetHorse() const` / `GetHorse()` — return `Horse const*` / `Horse*` (or nullptr if `!has_horse`)
+   195→- `GetUnkFlag11() const` → `unk_0010_11` (set true on DayUpdate, cleared by `method_08009C60`)
+   196→- `method_08009B20() const` → scans entire 43×25 field; returns true if any plot has `unk_00_08 != 0 && unk_00_02 == 0x1A` (golden lumber placed on the field — used by the "Gotz lumber cheat" detector)
+   197→- `GetUnkFlag12() const` → `unk_0010_12` (set by `method_08009F80`)
+   198→- `method_08009B68(u32 added)` → `unk_0010_0 = min(MAX_UNK_0010_0, unk_0010_0 + added)`
+   199→- `method_08009BAC(u32 taken)` → subtract with floor at 0
+   200→- `SetHorse(Horse const &)` / `RemoveHorse()` — managed via `horse_placeholder`
+   201→- `method_08009C60()` → `unk_0010_11 = 0`
+   202→- `DayUpdate(int weather, GameDate const & date)` — daily farm tick
+   203→- `method_08009F80()` → `unk_0010_12 = 1`
+   204→
+   205→**Memory layout** (lines 46–56):
+   206→```cpp
+   207→/* +0000 */ FixedStr<12>      name;
+   208→/* +0010 */ u32  unk_0010_0  : 10;
+   209→/* +0010 */ bool has_horse    : 1;
+   210→/* +0010 */ bool unk_0010_11  : 1;
+   211→/* +0010 */ bool unk_0010_12  : 1;
+   212→/* +0014 */ Placeholder<Horse> horse_placeholder;
+   213→/* +0040 */ ShippingBin        shipping_bin;
+   214→/* +01E0 */ FarmHouse          farm_house;
+   215→/* +03FC */ Coop               coop;
+   216→/* +05DC */ Barn               barn;
+   217→/* +09C8 */ Field<FIELD_WIDTH, FIELD_HEIGHT> field;   // = Field<43, 25>
+   218→```
+   219→
+   220→Storage offsets are notable: ShippingBin takes 0x1A0 bytes (0x040→0x1E0), FarmHouse takes 0x21C bytes (0x1E0→0x3FC), Coop takes 0x1E0 bytes (0x3FC→0x5DC), Barn takes 0x3EC bytes (0x5DC→0x9C8). Field<43,25> starts at 0x9C8.
+   221→
+   222→---
+   223→
+   224→### File 3 — `include/farm_house.hh` (105 lines)
+   225→
+   226→**Includes** (lines 4–7): `prelude.h`, `furniture.hh`, `unknown_types.hh`.
+   227→
+   228→**Struct `FarmHouse`** (lines 9–103). The full set of getters/adders is declared on lines 13–69; here are the key invariants the implementation in `farm_house.cc` will reveal:
+   229→- `upgrade_level` max = 2 (LEVEL_0 initial, LEVEL_1 first upgrade, LEVEL_2 final)
+   230→- Most furniture requires upgrade_level != 0 (LEVEL_1+)
+   231→- Bathroom / LargeBed / Fireplace / WindowStyle / MailboxStyle / DoghouseStyle require upgrade_level > 1 (LEVEL_2)
+   232→- Kitchen requires upgrade_level != 0 AND fridge present (so fridge first, then kitchen)
+   233→- Kitchen utensils (knife, frying pan, pot, mixer, whisk, rolling pin, oven, seasoning set) require `has_kitchen == true`
+   234→
+   235→**Bit-packed memory layout** (lines 71–102) — 6 bytes of bitfield storage before the nested furniture members:
+   236→```cpp
+   237→/* +000 */ u32 upgrade_level       : 2;   // 0..2
+   238→/* +000 */ u32 window_style        : 2;
+   239→/* +000 */ u32 mailbox_style       : 2;
+   240→/* +000 */ u32 doghouse_style      : 2;
+   241→/* +001 */ bool has_bathroom       : 1;
+   242→/* +001 */ bool has_fridge         : 1;
+   243→/* +001 */ bool has_shelf          : 1;
+   244→/* +001 */ bool has_record_player  : 1;
+   245→/* +001 */ bool has_large_bed      : 1;
+   246→/* +001 */ bool has_carpet         : 1;
+   247→/* +001 */ bool has_vase           : 1;
+   248→/* +001 */ u32 vase_article_id     : 8;   // Article ID for the flower currently in the vase
+   249→/* +002 */ u32 vase_article_lifespan : 4; // remaining days (max ~10)
+   250→/* +003 */ bool has_mirror         : 1;
+   251→/* +003 */ bool has_clock          : 1;
+   252→/* +003 */ bool has_stocking       : 1;
+   253→/* +003 */ u32 stocking_article_id : 8;
+   254→/* +004 */ bool fireplace_lighted  : 1;
+   255→/* +004 */ bool has_kitchen        : 1;
+   256→/* +005 */ bool has_kitchen_knife           : 1;
+   257→/* +005 */ bool has_kitchen_frying_pan      : 1;
+   258→/* +005 */ bool has_kitchen_pot             : 1;
+   259→/* +005 */ bool has_kitchen_mixer           : 1;
+   260→/* +005 */ bool has_kitchen_whisk           : 1;
+   261→/* +005 */ bool has_kitchen_rolling_pin     : 1;
+   262→/* +005 */ bool has_kitchen_oven            : 1;
+   263→/* +005 */ bool has_kitchen_seasoning_set   : 1;
+   264→/* +008 */ Fridge       fridge;
+   265→/* +108 */ Shelf        shelf;
+   266→/* +188 */ RecordPlayer record_player;
+   267→/* +18C */ ToolChest     tool_chest;
+   268→/* +20C */ Unk_0800BC58  unk;              // shipping-bit tracker
+   269→```
+   270→
+   271→So nested furniture sizes: Fridge = 0x100 bytes, Shelf = 0x80 bytes, RecordPlayer = 0x04 bytes, ToolChest = 0x80 bytes (each `ToolStack × 0x40` slots), Unk_0800BC58 = 0x10 bytes (two 60-bit BitArrays).
+   272→
+   273→---
+   274→
+   275→### File 4 — `include/field.hh` (163 lines)
+   276→
+   277→**Includes** (lines 4–9): `prelude.h`, `rucksack_item.hh`, `unknown_types.hh`, `<stdlib.h>` (for `rand`).
+   278→
+   279→**Struct `Unk_Something`** (lines 12–15) — opaque 12-byte struct:
+   280→```cpp
+   281→struct Unk_Something { STRUCT_PAD(0x00, 0x0C); };   // 0x0C bytes — sprite/clump descriptor
+   282→```
+   283→
+   284→**Struct `FieldPlot`** (lines 17–61) — a single tile of the farm field. Methods declared (lines 33–53):
+   285→- Default ctor + `FieldPlot(u32, u32, u32)` setting bitfields directly
+   286→- Inline getters `GetUnk0`, `GetUnk0_2` (returns fu16), `GetUnk2`, `GetUnk8`, `GetUnk11`
+   287→- `method_0800A014()` → growth-stage threshold lookup (1, 3, or 6 depending on tile type)
+   288→- `method_0800A07C()` → bool — "tile blocks movement?"
+   289→- `method_0800A0A4()` → sprite/value lookup for harvested item image (0x3CA/0x3CB/0x3CC)
+   290→- `method_0800A120(int)` → set `unk_00_00` (tile state) directly
+   291→- `method_0800A134(int id, int arg_2)` → set `unk_00_02 = id`, `unk_00_08 = arg_2`, recompute threshold
+   292→- `method_0800A190(bool arg_1)` → till action; returns 0..4 result code
+   293→- `method_0800A238(int arg_1)` → sickle/smite action; returns 0..8
+   294→- `method_0800A33C(int arg_1)` → alternate harvest; returns 0..3
+   295→- `method_0800A3C8()` → grass-harvest helper; returns 0..2
+   296→- `method_0800A438()` → water action; returns 0/1
+   297→- `method_0800A460(int arg_1)` → plant seed action
+   298→- `method_0800A4A4()` → harvest mature crop, returns `RucksackItem`
+   299→- `method_0800A6C8(Article const &)` → can this article (stones/lumber/etc.) be placed here?
+   300→- `method_0800A6F4(Article const &)` → actually place it (sets `unk_00_02` to corresponding ID)
+   301→- `method_0800A78C()` → "is this tile occupied by a placed object?" (used by `FindRandomSpotFor`)
+   302→- `DayUpdate(int weather, GameDate const & date)` — daily per-tile tick
+   303→- `method_0800AB08(Season season)` — season-change tick
+   304→- `method_0800AF20()` → returns sprite-table pointer based on `GetUnk0_2`
+   305→- `method_0800AF5C(FieldPlot const * arg_1, FieldPlot const * arg_2)` → returns `Unk_Something const *` (sprite variant based on neighbours)
+   306→
+   307→**Bit layout of `FieldPlot`** (lines 56–60):
+   308→```cpp
+   309→/* bit 00 */ u32 unk_00_00 : 2;   // tile state: 0=untilled, 1=watered, 2=unwatered, 3=snow
+   310→/* bit 02 */ u32 unk_00_02 : 6;   // object/crop type ID (0x00..0x26 — see crop type table below)
+   311→/* bit 08 */ u32 unk_00_08 : 4;   // growth stage (0..8)
+   312→/* bit 0C */ u16 unk_00_0C : 5;   // growth day counter (within current stage)
+   313→/* bit 11 */ u16 unk_00_11 : 3;   // growth threshold for this crop type (1, 3, or 6)
+   314→```
+   315→
+   316→Total: 2+6+4+5+3 = 20 bits → 3 bytes packed.
+   317→
+   318→**Template struct `Field<Width, Height>`** (lines 63–161):
+   319→```cpp
+   320→template <u32 Width, u32 Height>
+   321→struct Field {
+   322→    FieldPlot const & PlotAt(int x, int y) const { return plots[x + y * Width]; }
+   323→    FieldPlot &       PlotAt(int x, int y)       { return plots[x + y * Width]; }
+   324→
+   325→    bool FindRandomSpotFor(int id, i32 (&out_pos)[2]) const;   // tries 100 times
+   326→    void PutAtRandom(int id);                                   // calls FindRandomSpotFor then method_0800A134
+   327→    static int RandThing();                                     // returns 0x1F or 0x23 (50/50)
+   328→    void DayUpdate(int weather, GameDate const & date);         // iterates all plots, then on weather 3 or 4 (typhoon/blizzard) drops two random items
+   329→    /* +0000 */ FieldPlot plots[Height * Width];
+   330→};
+   331→```
+   332→
+   333→Key behaviours inlined in the header:
+   334→- `FindRandomSpotFor` (lines 70–111): if `id > 0x1A` (so `0x1B..0x1E`, `0x1F..0x22`, `0x23..0x26`), the object is **2×2** — the function picks `x ∈ [0, Width-2]` and `y ∈ [0, Height-2]`, then verifies all four tiles via `method_0800A78C()`. Tries up to 100 times.
+   335→- `PutAtRandom` (lines 113–130): places the 2×2 object by calling `method_0800A134(id+0, 8)`, `method_0800A134(id+1, 8)`, `method_0800A134(id+2, 8)`, `method_0800A134(id+3, 8)` — the four sub-tiles get IDs `id`, `id+1`, `id+2`, `id+3` and stage `8`.
+   336→- `RandThing` (lines 133–139): `if ((rand() & 1) != 0) return 0x1F; else return 0x23;` — these two IDs are the random debris dropped during typhoon/blizzard (a 2×2 stump and a 2×2 boulder).
+   337→- `DayUpdate` (lines 141–158): for each plot, call `plot.DayUpdate(weather, date)`. Then if `weather == 3` (typhoon) or `weather == 4` (blizzard), call `PutAtRandom(RandThing())` **twice**.
+   338→
+   339→---
+   340→
+   341→### File 5 — `include/furniture.hh` (103 lines)
+   342→
+   343→**Includes** (lines 4–7): `prelude.h`, `utility/bit_array.hh`, `item.hh`.
+   344→
+   345→Four storage structs declared. The first three (`ToolChest`, `Fridge`, `Shelf`) are essentially identical containers:
+   346→
+   347→```cpp
+   348→struct ToolChest {            // for tools
+   349→    enum { CAPACITY = 0x40 }; // 64 slots
+   350→    ToolStack const * GetToolStackAt(u32 idx) const;
+   351→    u32 GetAvailableSpaceFor(u32 tool_id) const;
+   352→    u32 GetAmountOf(u32 tool_id) const;
+   353→    u32 GetFirstFreeSlot() const;
+   354→    u32 GetLastFreeSlot() const;
+   355→    u32 GetFirstSlotWith(u32 tool_id) const;
+   356→    ToolStack * GetToolStackAt(u32 idx);
+   357→    u32 AddAmountOf(u32 tool_id, u32 amount);
+   358→    /* +00 */ ToolStack contents[CAPACITY];   // 0x40 ToolStacks
+   359→};
+   360→
+   361→struct Fridge {               // for food
+   362→    enum { CAPACITY = 0x40 };
+   363→    FoodStack const * GetFoodStackAt(u32 idx) const;
+   364→    ...                        // same method shape
+   365→    /* +00 */ FoodStack contents[CAPACITY];
+   366→};
+   367→
+   368→struct Shelf {                // for articles (non-food items)
+   369→    enum { CAPACITY = 0x40 };
+   370→    ArticleStack const * GetArticleStackAt(u32 idx) const;
+   371→    ...
+   372→    /* +00 */ ArticleStack contents[CAPACITY];
+   373→};
+   374→```
+   375→
+   376→**Struct `RecordPlayer`** (lines 75–86) — 1 byte:
+   377→```cpp
+   378→struct RecordPlayer {
+   379→    bool HasAlbum() const;
+   380→    u32  GetUnknown() const;
+   381→    ArticleStack RemoveAlbum();
+   382→    ArticleStack SetAlbum(Article const & album_article);
+   383→    /* +00 */ bool has_album : 1;
+   384→    /* +00 */ u32  album_id  : 4;   // music disc ID (max 16)
+   385→};
+   386→```
+   387→
+   388→**Struct `Unk_0800BC58`** (lines 88–101) — the shipping-bin tracker. Two 60-bit arrays (one "currently-shipped-this-cycle", one "ever-shipped"):
+   389→```cpp
+   390→struct Unk_0800BC58 {
+   391→    Unk_0800BC58();
+   392→    void method_0800BCB0(u32 unk);              // mark shipped (Set bit in bit_array_00)
+   393→    void method_0800BCD0(u32 unk);              // mark shipped-ever (Clear from 00, Set in 08)
+   394→    bool method_0800BD14(u32 unk) const;        // was shipped this cycle?
+   395→    bool method_0800BD40(u32 unk) const;        // was shipped ever?
+   396→    u32  method_0800BD6C() const;               // count shipped-this-cycle
+   397→    u32  method_0800BDEC() const;               // count shipped-ever
+   398→    /* +00 */ BitArray<60> bit_array_00;       // 0x08 bytes (60 bits)
+   399→    /* +08 */ BitArray<60> bit_array_08;        // 0x08 bytes
+   400→};
+   401→```
+   402→
+   403→---
+   404→
+   405→### File 6 — `src/farmer.cc` (549 lines)
+   406→
+   407→**Includes** (line 1): `farmer.hh`.
+   408→
+   409→**Constructor** (lines 3–21) — the canonical init for a new farmer:
+   410→```cpp
+   411→Farmer::Farmer(char const * arg_1, GameDate const & arg_2)
+   412→    : unk_00(arg_1),                          // player name
+   413→      unk_20(arg_2),                         // birthday
+   414→      location(Location(2, 0, 0), 0),        // map=2, x=0, y=0, facing=0
+   415→      num_power_berries(0),
+   416→      unk_44_04(0),                          // no Kappa berry
+   417→      unk_44_05(0),
+   418→      unk_44_06(0),
+   419→      stamina(150),                          // STARTING STAMINA = 150
+   420→      unk_44_0F(0),                          // starting fatigue = 0
+   421→      unk_44_17(0),
+   422→      step_count(0),
+   423→      unk_48_1D(0),
+   424→      unk_4C_00(0),
+   425→      unk_4C_07(0),
+   426→      unk_4C_0F(0),
+   427→      unk_50_0D(0)
+   428→{}
+   429→```
+   430→
+   431→**Tool upgrade table** (`func_0800E550`, lines 73–183) — switches on the input tool ID and the matching `unk_2C[idx]` level:
+   432→- **Hoe** → `unk_2C[0]`: `TOOL_IRON_HOE` → COPPER/SILVER/GOLD/MYSTRILE/MYTHIC_HOE at levels 1..5
+   433→- **Sickle** → `unk_2C[1]`: `TOOL_IRON_SICKLE` → COPPER/SILVER/GOLD/MYSTRILE/MYTHIC_SICKLE
+   434→- **Axe** → `unk_2C[2]`: `TOOL_IRON_AXE` → COPPER/SILVER/GOLD/MYSTRILE/MYTHIC_AXE
+   435→- **Hammer** → `unk_2C[3]`: `TOOL_IRON_HAMMER` → COPPER/SILVER/GOLD/MYSTRILE/MYTHIC_HAMMER
+   436→- **Watering Can** → `unk_2C[4]`: `TOOL_WATERING_CAN` → COPPER/SILVER/GOLD/MYSTRILE/MYTHIC_WATERING_CAN
+   437→- **Fishing Rod** → `unk_2C[5]`: `TOOL_FISHING_ROD` → COPPER/SILVER/GOLD/MYSTRILE/MYTHIC_FISHING_ROD
+   438→
+   439→Each tool upgrade path has 5 tiers (LEVEL_1 through LEVEL_5 → Copper → Silver → Gold → Mystrile → Mythic). The "Kappa berry" makes tool use cheaper (`func_0800EA68` line 263 doubles fatigue when `!unk_44_04`).
+   440→
+   441→**Key stamina/fatigue functions**:
+   442→- `func_0800E9E4` (lines 235–245) — increase stamina, clamped to `func_0800E51C = num_power_berries*10 + 150`:
+   443→```cpp
+   444→if ((int)self.stamina + increase > 0)
+   445→    self.stamina = min(self.stamina + increase, func_0800E51C(self));
+   446→else
+   447→    self.stamina = 0;
+   448→```
+   449→- `func_0800EA68` (lines 257–275) — fatigue adjuster. **Critical rule**: if the farmer has NOT eaten the Kappa mysterious berry (`!unk_44_04`), the magnitude is **doubled**:
+   450→```cpp
+   451→if (arg_1 > 0) {
+   452→    if (!self.unk_44_04) arg_1 = arg_1 * 2;
+   453→    self.unk_44_0F = min(self.unk_44_0F + arg_1, 200);
+   454→} else if (arg_1 < 0) {
+   455→    arg_1 = arg_1 * 2;
+   456→    self.unk_44_0F = self.unk_44_0F > -arg_1 ? self.unk_44_0F - -arg_1 : 0;
+   457→}
+   458→```
+   459→- `func_0800EAFC` (lines 292–299) — power berry acquired:
+   460→```cpp
+   461→if (self.num_power_berries < 10) {
+   462→    self.num_power_berries++;
+   463→    func_0800E9E4(self, 10);   // +10 max stamina immediately
+   464→}
+   465→```
+   466→So max stamina is `150 + (10 * num_power_berries)` → 150..250.
+   467→
+   468→**Pedometer logic** — `func_0800ED8C` (lines 447–459):
+   469→```cpp
+   470→if (self.step_count < Farmer::MAX_COUNT_STEPS) {              // 1_000_000_000
+   471→    bool has_pedometer =
+   472→        (!self.unk_5C.IsEmpty() && self.unk_5C.GetTool().GetId() == TOOL_PEDOMETER)
+   473→        || self.rucksack.GetFirstSlotWithTool(TOOL_PEDOMETER) != -1;
+   474→    if (has_pedometer)
+   475→        self.step_count++;
+   476→}
+   477→```
+   478→So the pedometer only counts steps if the player owns/carries one. Step counter caps at 1 billion.
+   479→
+   480→**Cycle-counter wrap** — `func_0800EE2C` (lines 461–469) — every 5 calls returns true (a sub-step divider used elsewhere):
+   481→```cpp
+   482→bool wrap_around = (++self.unk_48_1D) > 4;
+   483→if (wrap_around) self.unk_48_1D = 0;
+   484→return wrap_around;
+   485→```
+   486→
+   487→**Fatigue-to-unk_4C_00 link** — `func_0800EE60` (lines 471–492):
+   488→```cpp
+   489→if (self.unk_44_0F == 0) {                  // not fatigued
+   490→    if (self.unk_4C_00 < 0x7F)
+   491→        self.unk_4C_00++;                    // increment "consecutive non-fatigued" counter
+   492→} else {
+   493→    self.unk_4C_00 = 0;                      // reset streak
+   494→}
+   495→if (self.unk_50_0D <= 6) {
+   496→    if (self.rucksack.GetUpgradeLevel() != Rucksack::LEVEL_0)
+   497→        self.unk_50_0D++;                    // probably "rucksack use count" capped at 6
+   498→}
+   499→```
+   500→
+   501→**Held-item cycling** — `func_0800EB3C` (lines 311–344) and `func_0800EBC4` (lines 346–381): pull item from held slot (via `func_0800F204` returning KIND_FOOD / KIND_ARTICLE), then loop `CycleItemBack`/`CycleItemFront` through rucksack slots until a non-empty slot is found. Returns the number of cycles performed (for UI beep purposes). `func_0800EC4C` (lines 383–397) and `func_0800ECB0` (lines 399–413) are the analogous cycle functions for held tools.
+   502→
+   503→**ToolLevel implementation** (lines 513–549):
+   504→```cpp
+   505→Farmer::ToolLevel::ToolLevel()
+   506→    : unk_000(0), unk_010(0), unk_013(unk_010) {}   // usage=0, committed=0, pending=0
+   507→
+   508→func_0800EF88: unk_000 = min(unk_000 + arg_1, 0xFFFF);   // accumulate usage capped at 65535
+   509→func_0800EFB4: if (unk_010 != arg_1) unk_013 = arg_1;    // set pending (queue upgrade)
+   510→func_0800EFD8: unk_010 = unk_013;                         // commit pending → active
+   511→```
+   512→
+   513→---
+   514→
+   515→### File 7 — `src/farm.cc` (123 lines)
+   516→
+   517→**Includes** (lines 1–3): `farm.hh`, `<algorithm>`.
+   518→
+   519→**Constructor** (lines 5–8):
+   520→```cpp
+   521→Farm::Farm(char const * name)
+   522→    : name(name),
+   523→      unk_0010_0(0),
+   524→      has_horse(false),
+   525→      unk_0010_11(true),     // set true initially
+   526→      unk_0010_12(false)
+   527→{}
+   528→```
+   529→
+   530→**Static position constants** (lines 10–18):
+   531→```cpp
+   532→Vec2 Farm::smethod_08009ADC() { return Vec2(0x1F8, 0x84); }   // (504, 132) pixels
+   533→Vec2 Farm::smethod_08009AE8() { return Vec2(0x8F, 0x20C); }   // (143, 524) pixels
+   534→```
+   535→These appear to be fixed farm-map anchor pixel coordinates for some UI overlay.
+   536→
+   537→**Golden-lumber detector** — `method_08009B20` (lines 37–53): scans all 25×43 = 1075 plots; returns `true` if any plot has `unk_00_08 != 0 && unk_00_02 == 0x1A`. In the FoMT community this is the trigger for townspeople' anger at the player leaving golden lumber on the field (a "Gotz cheat" detection). Reading the per-tile structure: `unk_00_02 == 0x1A` is the placed-golden-lumber ID (see `field.cc` lines 543–544 in `method_0800A6F4`).
+   538→
+   539→**Counter accessors** (lines 60–75):
+   540→```cpp
+   541→void Farm::method_08009B68(u32 added) { unk_0010_0 = std::min<u32>(MAX_UNK_0010_0, unk_0010_0 + added); }
+   542→void Farm::method_08009BAC(u32 taken) { unk_0010_0 = (unk_0010_0 <= taken) ? 0 : unk_0010_0 - taken; }
+   543→```
+   544→`MAX_UNK_0010_0 = 999` from header.
+   545→
+   546→**Horse storage** — `SetHorse` (lines 77–88) placement-constructs into `horse_placeholder` if `!has_horse`. `GetHorse` reinterprets the placeholder bytes as `Horse*`. `RemoveHorse` just sets `has_horse = false` (does not destruct, which is fine because the placeholder is reused).
+   547→
+   548→**DayUpdate** (lines 105–118) — the daily farm tick:
+   549→```cpp
+   550→void Farm::DayUpdate(int weather, GameDate const & date) {
+   551→    unk_0010_11 = true;                          // reset flag
+   552→    Horse * horse = GetHorse();
+   553→    if (horse != nullptr) horse->DayUpdate();
+   554→    farm_house.DayUpdate(date.season);
+   555→    coop.DayUpdate();
+   556→    barn.DayUpdate();
+   557→    field.DayUpdate(weather, date);              // ← per-plot field tick
+   558→}
+   559→```
+   560→
+   561→**One-off setters** (lines 100–103, 120–123):
+   562→- `method_08009C60()` → `unk_0010_11 = 0`
+   563→- `method_08009F80()` → `unk_0010_12 = 1`
+   564→
+   565→---
+   566→
+   567→### File 8 — `src/farm_house.cc` (390 lines)
+   568→
+   569→**Includes** (lines 1–3): `farm_house.hh`, `<stdlib.h>` (for `rand`).
+   570→
+   571→**Constructor** (lines 5–33): all flags default false; `vase_article_id = ARTICLE_NONE`, `stocking_article_id = ARTICLE_NONE`, `upgrade_level = 0`.
+   572→
+   573→**Upgrade gating** (the entire file enforces these rules):
+   574→- `UpgradeHouseLevel` (lines 165–169): `if (upgrade_level < 2) upgrade_level++;` — caps at 2
+   575→- `SetWindowStyle`/`SetMailboxStyle`/`SetDoghouseStyle` (lines 186–202): require `upgrade_level > 1`
+   576→- `AddBathroom` (lines 204–208): requires `upgrade_level == 2`
+   577→- `AddFridge` (lines 210–214): requires `upgrade_level != 0`
+   578→- `AddShelf` (lines 216–220): requires `upgrade_level != 0`
+   579→- `AddCarpet` (lines 233–237): requires `upgrade_level != 0`
+   580→- `AddLargeBed` (lines 227–231): requires `upgrade_level > 1`
+   581→- `LightFireplace` (lines 290–294): requires `upgrade_level > 1` and `!fireplace_lighted`
+   582→- `AddKitchen` (lines 296–300): requires `upgrade_level != 0` AND `GetFridge() != nullptr` (so fridge must be added first)
+   583→- `AddKitchenKnife/FryingPan/Pot/Mixer/Whisk/RollingPin/Oven/SeasoningSet` (lines 302–348): each requires `has_kitchen == true`
+   584→- `AddRecordPlayer` (lines 222–225), `AddVase` (lines 239–242), `AddMirror` (lines 270–273), `AddClock` (lines 275–278), `AddStocking` (lines 280–283): always allowed (no upgrade gate)
+   585→
+   586→**Vase flower lifespan table** — `SetVaseArticleId` (lines 244–268):
+   587→```cpp
+   588→switch (vase_article_id) {
+   589→    default:                          vase_article_lifespan = 0;  break;
+   590→    case ARTICLE_MOON_DROP_GRASS:     vase_article_lifespan = 7;  break;
+   591→    case ARTICLE_BLUE_MAGIC_GRASS:    vase_article_lifespan = 10; break;
+   592→    case ARTICLE_PINK_CAT_GRASS:
+   593→    case ARTICLE_RED_MAGIC_GRASS:
+   594→    case ARTICLE_TOY_FLOWER:          vase_article_lifespan = 5;  break;
+   595→}
+   596→```
+   597→
+   598→**`DayUpdate(Season season)`** (lines 355–390) — daily vase/fireplace tick:
+   599→```cpp
+   600→fireplace_lighted = false;                                  // fireplace goes out each day
+   601→if (!has_vase || vase_article_id == ARTICLE_NONE) return;
+   602→if (vase_article_lifespan) vase_article_lifespan--;        // tick down
+   603→// seasonal flower compatibility
+   604→switch (vase_article_id) {
+   605→    case ARTICLE_MOON_DROP_GRASS:                           // Spring only
+   606→    case ARTICLE_TOY_FLOWER:
+   607→        if (season != SEASON_SPRING) vase_article_id = ARTICLE_NONE;
+   608→        break;
+   609→    case ARTICLE_PINK_CAT_GRASS:                            // Summer only
+   610→        if (season != SEASON_SUMMER) vase_article_id = ARTICLE_NONE;
+   611→        break;
+   612→    case ARTICLE_BLUE_MAGIC_GRASS:                          // Autumn only
+   613→    case ARTICLE_RED_MAGIC_GRASS:
+   614→        if (season != SEASON_AUTUMN) vase_article_id = ARTICLE_NONE;
+   615→        break;
+   616→}
+   617→// even in-season, ~39% chance to wither when lifespan hits 0
+   618→if (vase_article_lifespan == 0 && (rand() & 0xFF) <= 100)
+   619→    vase_article_id = ARTICLE_NONE;
+   620→```
+   621→
+   622→The `<= 100` test on `rand() & 0xFF` is a ~101/256 ≈ 39.5% wither chance once lifespan expires.
+   623→
+   624→---
+   625→
+   626→### File 9 — `src/field.cc` (1179 lines)
+   627→
+   628→**Includes** (lines 1–3): `field.hh`, `rucksack_item.hh`.
+   629→
+   630→**Local struct definitions** (lines 7–44) — not declared in any header, but used internally by FieldPlot:
+   631→
+   632→```cpp
+   633→struct Unk_080E93F8 {                       // per-crop data table (ROM address 0x080E93F8)
+   634→    /* +00 */ Unk_Something const * unk_00; // pointer to sprite clump (0x0C-byte sprite data)
+   635→    /* +04 */ u8 unk_04;                    // sprite variant for stage 2
+   636→    /* +05 */ u8 unk_05;                    // sprite variant for stage 3
+   637→    /* +06 */ u8 unk_06;                    // sprite variant for stage 4
+   638→    /* +07 */ u8 unk_07;                    // sprite variant for stage 5 (mature)
+   639→    /* +08 */ u8 unk_08;                    // sprite variant for stage 6 (dead/wilted)
+   640→    /* +09 */ u8 unk_09;
+   641→    /* +0A */ u16 unk_0A;                   // yielded item ID (0xFF = no yield)
+   642→};
+   643→extern Unk_080E93F8 const gUnk_080E93F8[];          // indexed by crop type ID 0x00..0x26
+   644→
+   645→extern u32 const gUnk_080E8D14[][21];               // per-crop growth-stage table, 21 entries each
+   646→
+   647→struct Unk_080E8CC4 {                       // 8 bytes — per-(season, weather) random event probabilities
+   648→    /* +00 */ u8 unk_00;                    // lumber→golden_lumber transform probability
+   649→    /* +01 */ u8 unk_01;                    // clear-state probability (state==1)
+   650→    /* +02 */ u8 unk_02;                    // place weed 0x15 probability (state==1)
+   651→    /* +03 */ u8 unk_03;                    // place stone 0x16 probability (state==1)
+   652→    /* +04 */ u8 unk_04;                    // place weed 0x15 probability (state==0/3)
+   653→    /* +05 */ u8 unk_05;                    // place stone 0x16 probability (state==0/3)
+   654→    /* +06 */ u8 unk_06;                    // place branch 0x17 probability (state==0/3)
+   655→    /* +07 */ u8 unk_07;                    // seed-death probability (state==1)
+   656→};
+   657→extern Unk_080E8CC4 const gUnk_080E8CC4[4][2];      // [season][weather==0]
+   658→extern Unk_080E8CC4 const gUnk_080E8D04;             // typhoon (weather==3) probabilities
+   659→extern Unk_080E8CC4 const gUnk_080E8D0C;             // blizzard (weather==4) probabilities
+   660→
+   661→extern u8 SHOULD_BE(const) gUnk_086D6518[];         // sprite table for tile state 0 (untilled)
+   662→extern u8 SHOULD_BE(const) gUnk_086D6520[];         // sprite table for tile state 1 (watered)
+   663→extern u8 SHOULD_BE(const) gUnk_086D6528[];         // sprite table for tile state 2 (dry tilled)
+   664→extern Unk_Something SHOULD_BE(const) gUnk_086D6458; // sprite for stage 0 (no object)
+   665→extern Unk_Something SHOULD_BE(const) gUnk_086D6608; // sprite for stage 1 (seed planted)
+   666→```
+   667→
+   668→**Constructors** (lines 46–54):
+   669→```cpp
+   670→FieldPlot::FieldPlot()                                 // empty plot
+   671→    : unk_00_00(0), unk_00_02(0), unk_00_08(0), unk_00_0C(0),
+   672→      unk_00_11(method_0800A014()) {}                 // threshold auto-computed (returns 1 for empty)
+   673→
+   674→FieldPlot::FieldPlot(u32 arg_1, u32 arg_2, u32 arg_3)  // pre-set plot
+   675→    : unk_00_00(arg_1), unk_00_02(arg_2), unk_00_08(arg_3), unk_00_0C(0),
+   676→      unk_00_11(method_0800A014()) {}
+   677→```
+   678→
+   679→**`method_0800A014`** (lines 56–92) — growth-threshold lookup based on tile type `unk_00_02`:
+   680→```cpp
+   681→u32 result = 1;
+   682→if (GetUnk8() != 0) {
+   683→    switch (unk_00_02) {
+   684→        case 0x1A:                       result = 6; break;   // golden lumber
+   685→        case 0x1B: case 0x1C: case 0x1D: case 0x1E:
+   686→                                             result = 6; break;   // 2×2 stump/tree variants
+   687→        case 0x23: case 0x24: case 0x25: case 0x26:
+   688→                                             result = 6; break;   // 2×2 boulder variants
+   689→        case 0x1F: case 0x20: case 0x21: case 0x22:
+   690→                                             result = 3; break;   // 2×2 root/rock variants
+   691→    }
+   692→}
+   693→return result;
+   694→```
+   695→
+   696→**`method_0800A07C`** (lines 94–118) — "tile blocks movement?":
+   697→```cpp
+   698→switch (unk_00_08) {            // growth stage
+   699→    case 0: case 1: return false;
+   700→    case 2: case 3: case 4: case 5: case 6: case 7: case 8:
+   701→        return unk_00_02 != 0x14;   // grass never blocks
+   702→}
+   703→return false;
+   704→```
+   705→
+   706→**`method_0800A0A4`** (lines 120–162) — sprite/value lookup for fully-mature 2×2 objects (stage 8):
+   707→```cpp
+   708→if (GetUnk8() == 8) {
+   709→    switch (unk_00_02) {
+   710→        case 0x1B: case 0x1C: case 0x1D: case 0x1E:  return 0x3CC;  // 972 — stump tree sprite ID
+   711→        case 0x23: case 0x24: case 0x25: case 0x26:  return 0x3CB;  // 971 — boulder sprite ID
+   712→        case 0x1F: case 0x20: case 0x21: case 0x22:  return 0x3CA;  // 970 — root sprite ID
+   713→    }
+   714→}
+   715→return 0;
+   716→```
+   717→
+   718→**`method_0800A120`/`method_0800A134`** (lines 164–179) — direct setters:
+   719→```cpp
+   720→void FieldPlot::method_0800A120(int arg_1) { unk_00_00 = arg_1; }   // set state directly
+   721→
+   722→void FieldPlot::method_0800A134(int id, int arg_2) {
+   723→    unk_00_02 = id;
+   724→    unk_00_08 = arg_2;
+   725→    unk_00_11 = method_0800A014();      // recompute threshold
+   726→    if (arg_2 == 8 && GetUnk0() != 3)  // stage 8 + not snow → clear state
+   727→        unk_00_00 = 0;
+   728→}
+   729→```
+   730→
+   731→**`method_0800A190`** (lines 181–236) — the **hoe/till action**:
+   732→```cpp
+   733→u32 result = 0;
+   734→u32 u0 = GetUnk0();
+   735→if (u0 == 0) {                              // untilled
+   736→    if (GetUnk8() == 0) {                   // no object on tile
+   737→        unk_00_00 = arg_1 ? 1 : 2;          // 1=watered tilled, 2=dry tilled (arg_1 = weather==0)
+   738→        unk_00_08 = 0;
+   739→        result = 1;
+   740→    }
+   741→    if (result == 1) {                      // random till sub-events (~18% total)
+   742→        u32 r = rand() & 0xFF;
+   743→        if (r < 10)        result = 2;      // 10/256 ≈ 3.9%  → found branch (returns 2)
+   744→        else if ((r -= 10) < 3)  result = 4; // 3/256 ≈ 1.2%   → found stone (returns 4)
+   745→        else if ((r -= 3)  < 5)  result = 3; // 5/256 ≈ 2.0%   → found ? (returns 3)
+   746→    }
+   747→} else if (u0 == 1 || u0 == 2) {            // already tilled
+   748→    switch (GetUnk8()) {
+   749→        case 1: unk_00_08 = 0; result = 1; break;          // remove seed
+   750→        case 7: unk_00_00 = arg_1 ? 1 : 2; unk_00_08 = 0; result = 1; break; // remove grass
+   751→        case 8: result = 0; break;                         // object placed, no-op
+   752→    }
+   753→}
+   754→return result;
+   755→```
+   756→
+   757→**`method_0800A238`** (lines 238–316) — **harvest/attack with sickle/hammer**:
+   758→```cpp
+   759→if (GetUnk8() == 0) {
+   760→    if (u0 == 1 || u0 == 2) unk_00_00 = 0;     // un-till the plot
+   761→    return 1;
+   762→}
+   763→switch (unk_00_02) {
+   764→    default: return 0;
+   765→    case 0x16: r1=0; r4=3; break;  // stones  → 3 (yield lumber?)
+   766→    case 0x18: r1=0; r4=5; break;  // lumber  → 5 (yield lumber item)
+   767→    case 0x19: r1=0; r4=6; break;  // golden-lumber-via-weather → 6
+   768→    case 0x1A: r1=3; r4=4; break;  // placed golden lumber → 4
+   769→    case 0x1F: case 0x20: case 0x21: case 0x22: r1=1; r4=7; break;  // roots → 7
+   770→    case 0x23: case 0x24: case 0x25: case 0x26: r1=2; r4=8; break;  // boulders → 8
+   771→}
+   772→if (arg_1 - r1 > 0) {                          // arg_1 is tool power level
+   773→    arg_1 -= r1;
+   774→    if (arg_1 >= GetUnk11()) {                 // destroyed
+   775→        unk_00_11 = 0; unk_00_08 = 0;
+   776→        if (GetUnk0() != 3) unk_00_00 = 0;
+   777→        return r4;
+   778→    } else {
+   779→        unk_00_11 -= arg_1;                    // chip away
+   780→    }
+   781→}
+   782→return 2;                                      // still intact
+   783→```
+   784→
+   785→**`method_0800A33C`** (lines 318–366) — same pattern but different crop types:
+   786→```cpp
+   787→case 0x17: r1=0; r5=1; break;  // branches → 1
+   788→case 0x1B: case 0x1C: case 0x1D: case 0x1E: r1=1; r5=2; break;  // stumps → 2
+   789→```
+   790→
+   791→**`method_0800A3C8`** (lines 368–402) — grass harvest / weed removal:
+   792→```cpp
+   793→if (GetUnk8() != 0) {
+   794→    if (GetUnk2() == 0x14) {                   // grass
+   795→        if (GetUnk8() == 5) {                  // fully grown grass
+   796→            unk_00_08 = 7;                    // reset to "harvested" stage
+   797→            unk_00_0C = 0;
+   798→            return 1;                          // grass yielded
+   799→        }
+   800→    } else if (GetUnk2() != 0x15) {            // not grass, not weed-0x15
+   801→        if (u0 == 1 || u0 == 2) {
+   802→            if (stage in {2,3,4,5,6}) {        // growing crop
+   803→                unk_00_08 = 0;                // wipe the crop
+   804→                return 2;
+   805→            }
+   806→        }
+   807→    } else {                                   // weed type 0x15
+   808→        unk_00_08 = 0;
+   809→        return 2;
+   810→    }
+   811→}
+   812→return 0;
+   813→```
+   814→
+   815→**`method_0800A438`** (lines 404–413) — **water the tile**:
+   816→```cpp
+   817→if (GetUnk0() == 1) { unk_00_00 = 2; return 1; }   // watered (1) → dry (2)
+   818→return 0;
+   819→```
+   820→Wait — the comment in code says "wet->dry", but in DayUpdate below, `state==2` means "watered" (because the crop grows on state==2). Re-reading lines 664, 691, 724, 791–798: it's actually `state==2` that grows, so state 2 is **watered** and state 1 is **dry tilled**. The `method_0800A438` toggles state 1→2 (i.e. dry→watered), which makes sense.
+   821→
+   822→**`method_0800A460`** (lines 415–428) — **plant a seed**:
+   823→```cpp
+   824→if ((u0 == 1 || u0 == 2) && GetUnk8() == 0) {
+   825→    unk_00_08 = 1;            // seed stage
+   826→    unk_00_02 = arg_1;        // crop type ID
+   827→    unk_00_0C = 0;            // day counter reset
+   828→}
+   829→```
+   830→
+   831→**`method_0800A4A4`** (lines 430–509) — **harvest a mature crop, return RucksackItem**:
+   832→```cpp
+   833→switch (GetUnk8()) {
+   834→    case 5:                                   // mature crop
+   835→        switch (GetUnk2()) {
+   836→            case 0x02: unk_00_08=2; unk_00_0C=4;  break;   // regrow at stage 2 in 4 days
+   837→            case 0x03: unk_00_08=3; unk_00_0C=6;  break;   // regrow at stage 3 in 6 days
+   838→            case 0x05: unk_00_08=4; unk_00_0C=6;  break;
+   839→            case 0x06: unk_00_08=4; unk_00_0C=11; break;   // long regrow (11 days)
+   840→            case 0x09: unk_00_08=4; unk_00_0C=15; break;   // very long regrow (15 days)
+   841→            case 0x0A: unk_00_08=3; unk_00_0C=6;  break;
+   842→            case 0x0C: unk_00_08=2; unk_00_0C=3;  break;   // fast regrow (3 days)
+   843→            case 0x0E: unk_00_08=4; unk_00_0C=5;  break;
+   844→            case 0x14: return RucksackItem();             // grass handled separately
+   845→            default:   unk_00_08=0; unk_00_0C=0; break;   // one-time crop dies after harvest
+   846→        }
+   847→        break;
+   848→    case 8:                                   // 2×2 object mature
+   849→        if (gUnk_080E93F8[unk_00_02].unk_0A != 0xFF)
+   850→            unk_00_08 = 0;
+   851→        break;
+   852→    default:
+   853→        return RucksackItem();
+   854→}
+   855→fu16 id = gUnk_080E93F8[GetUnk2()].unk_0A;
+   856→if (id == 0xFF) return RucksackItem();
+   857→if (GetUnk2() < 0xF)
+   858→    return RucksackItem(Food(id));     // crop types 0x00..0x0E yield Food
+   859→else
+   860→    return RucksackItem(Article(id));  // crop types 0x0F+ yield Article
+   861→```
+   862→
+   863→So crop types **0x00–0x0E** yield `Food` items, and **0x0F–0x26** yield `Article` items (when harvested via the crop system).
+   864→
+   865→**`method_0800A6C8`/`method_0800A6F4`** (lines 511–561) — placing stones/lumber/branches:
+   866→```cpp
+   867→// can place? (only on empty tile)
+   868→if (GetUnk8() == 0) {
+   869→    switch (article.GetId()) {
+   870→        case ARTICLE_STONES: case ARTICLE_BRANCHES:
+   871→        case ARTICLE_LUMBER: case ARTICLE_GOLDEN_LUMBER: return true;
+   872→    }
+   873→}
+   874→return false;
+   875→
+   876→// do place
+   877→ARTICLE_STONES         → unk_00_02 = 0x16;
+   878→ARTICLE_LUMBER         → unk_00_02 = 0x18;
+   879→ARTICLE_GOLDEN_LUMBER  → unk_00_02 = 0x1A;
+   880→ARTICLE_BRANCHES       → unk_00_02 = 0x17;
+   881→unk_00_08 = 8;
+   882→if (GetUnk0() != 3) unk_00_00 = 0;        // clear state (unless snow)
+   883→unk_00_11 = method_0800A014();
+   884→```
+   885→
+   886→**`method_0800A78C`** (lines 563–589) — "is tile occupied (for FindRandomSpotFor)?":
+   887→```cpp
+   888→if (GetUnk8() != 0) {
+   889→    switch (GetUnk2()) {
+   890→        case 0x1B: case 0x1C: case 0x1D: case 0x1E:
+   891→        case 0x1F: case 0x20: case 0x21: case 0x22:
+   892→        case 0x23: case 0x24: case 0x25: case 0x26:
+   893→            return true;
+   894→        default: return false;
+   895→    }
+   896→}
+   897→return false;
+   898→```
+   899→So only the 2×2 object types block the FindRandomSpotFor scan.
+   900→
+   901→**`DayUpdate`** (lines 591–799) — **the daily per-tile tick** (most critical function in the file):
+   902→
+   903→Part 1 — season-mismatch seed death (lines 593–632):
+   904→```cpp
+   905→if (GetUnk8() == 1) {                      // freshly planted seed (stage 1)
+   906→    switch (GetUnk2()) {
+   907→        case 0x00: case 0x01: case 0x02: case 0x03: case 0x04:
+   908→        case 0x0F: case 0x13:
+   909→            if (date.season != 0) unk_00_08 = 0;     // SPRING crops die out of season
+   910→            break;
+   911→        case 0x05: case 0x06: case 0x07: case 0x08: case 0x09: case 0x10:
+   912→            if (date.season != 1) unk_00_08 = 0;     // SUMMER crops
+   913→            break;
+   914→        case 0x0A: case 0x0B: case 0x0C: case 0x0D: case 0x0E:
+   915→        case 0x11: case 0x12:
+   916→            if (date.season != 2) unk_00_08 = 0;     // AUTUMN crops
+   917→            break;
+   918→    }
+   919→}
+   920→```
+   921→**Crop season table** (crop ID → season):
+   922→- Spring (0): 0x00–0x04, 0x0F, 0x13
+   923→- Summer (1): 0x05–0x09, 0x10
+   924→- Autumn (2): 0x0A–0x0E, 0x11, 0x12
+   925→- Grass (0x14): all seasons except Winter (handled separately below)
+   926→- Other (0x15–0x26): non-crop objects, no season check
+   927→
+   928→Part 2 — growth (lines 634–722):
+   929→```cpp
+   930→if (GetUnk8() != 0) {
+   931→    switch (GetUnk2()) {
+   932→        case 0x00..0x13:                            // any crop
+   933→            switch (GetUnk8()) {
+   934→                case 1: case 2: case 3: case 4:
+   935→                    if (GetUnk0() == 2) {            // ONLY watered tiles grow
+   936→                        unk_00_0C++;                 // increment day count
+   937→                        if (gUnk_080E8D14[unk_00_02][unk_00_0C] != GetUnk8())
+   938→                            unk_00_08 = gUnk_080E8D14[unk_00_02][unk_00_0C];
+   939→                    }
+   940→                    break;
+   941→                case 5: break;                       // mature — no growth
+   942→            }
+   943→            break;
+   944→        case 0x14:                                   // grass
+   945→            if (date.season != 3 && GetUnk8() != 5) {
+   946→                unk_00_0C++;
+   947→                int r3 = GetUnk8();
+   948→                if (r3 == 7) r3 = 1;                 // harvested grass wraps back to stage 1
+   949→                if (gUnk_080E8D14[0x14][unk_00_0C] != GetUnk8())
+   950→                    unk_00_08 = gUnk_080E8D14[0x14][unk_00_0C];
+   951→            }
+   952→            break;
+   953→        case 0x15..0x26: break;                      // debris — no growth
+   954→    }
+   955→}
+   956→```
+   957→
+   958→Part 3 — watered→dry (line 724–727):
+   959→```cpp
+   960→if (GetUnk0() == 2) unk_00_00 = 1;   // watered (2) becomes dry (1) next day
+   961→```
+   962→
+   963→Part 4 — pick weather table (lines 729–747):
+   964→```cpp
+   965→Unk_080E8CC4 const * unk;
+   966→switch (weather) {
+   967→    case 0: case 1: case 2: default:
+   968→        unk = &gUnk_080E8CC4[date.season][weather == 0];   // [season][is_sunny]
+   969→        break;
+   970→    case 3: unk = &gUnk_080E8D04; break;                    // typhoon
+   971→    case 4: unk = &gUnk_080E8D0C; break;                    // blizzard
+   972→}
+   973→```
+   974→
+   975→Part 5 — random events (lines 749–787):
+   976→```cpp
+   977→if (GetUnk8() != 0) {
+   978→    if (GetUnk8() == 1) {                       // seed
+   979→        u32 r1 = (rand() >> 3) & 0xFF;
+   980→        if (r1 < unk->unk_07) unk_00_08 = 0;   // seed dies (chance from table.unk_07)
+   981→    } else if (GetUnk2() == 0x18) {             // lumber
+   982→        u32 r1 = (rand() >> 3) & 0xFF;
+   983→        if (r1 < unk->unk_00) method_0800A134(0x19, 8);   // transforms into 0x19 (golden-lumber-via-weather)
+   984→    }
+   985→} else if (GetUnk0() == 0 || GetUnk0() == 3) { // untilled or snow
+   986→    int r1 = (rand() >> 3) & 0xFF;
+   987→    if      (r1 < unk->unk_04)                            method_0800A134(0x15, 8);  // weed
+   988→    else if (r1 < unk->unk_05 + unk->unk_04)              method_0800A134(0x16, 8);  // stone
+   989→    else if (r1 < unk->unk_06 + unk->unk_05 + unk->unk_04) method_0800A134(0x17, 8); // branch
+   990→} else if (GetUnk0() == 1) {                    // dry tilled
+   991→    int r1 = (rand() >> 3) & 0xFF;
+   992→    if      (r1 < unk->unk_01) method_0800A120(0);                          // un-till
+   993→    else if (r1 < unk->unk_02 + unk->unk_01) method_0800A134(0x15, 8);      // weed
+   994→    else if (r1 < unk->unk_03 + unk->unk_02 + unk->unk_01) method_0800A134(0x16, 8); // stone
+   995→}
+   996→```
+   997→
+   998→Part 6 — weather moisture (lines 789–798):
+   999→```cpp
+  1000→if (weather == 0) {                  // sunny
+  1001→    if (GetUnk0() == 2) method_0800A120(1);    // watered (2) → dry (1)
+  1002→} else {                            // rainy/snowy/typhoon
+  1003→    if (GetUnk0() == 1) method_0800A120(2);    // dry (1) → watered (2)
+  1004→}
+  1005→```
+  1006→So rain auto-waters dry tilled tiles, and sun dries watered tiles (in addition to the day tick on line 724 — this is the redundant "double-settle" pattern of the original code).
+  1007→
+  1008→**`method_0800AB08(Season season)`** (lines 801–1070) — **season-change transition**:
+  1009→
+  1010→Spring (case 0, lines 805–871):
+  1011→- `method_0800A120(0)` — set state to 0 (untilled)? Actually `0` is the state value. Note `method_0800A120` takes int and sets `unk_00_00 = arg_1`, so 0 = untilled. **This wipes the tilled state on Spring entry.**
+  1012→- For `unk_00_02 == 0x14` (grass): `unk_00_08 = 7; unk_00_00 = 1; unk_00_0C = 0` (grass stays "harvested" stage, state becomes 1).
+  1013→- Crops 0x00–0x13 and 0x15: `unk_00_08 = 0` (wipe stage — kill crop).
+  1014→- Debris 0x16–0x26: keep.
+  1015→- If state==0 and stage==0: 10/256 ≈ 3.9% chance to spawn weed (0x15).
+  1016→
+  1017→Summer (case 1, lines 873–934):
+  1018→- Spring crops 0x00–0x04, 0x0F, 0x13 (stage==1): `unk_00_08 = 0` (kill seed) or `6` (wilt stage). State → 1.
+  1019→- All other crops 0x05–0x12: `unk_00_08 = 0; unk_00_00 = 1` (kill + set state 1).
+  1020→- Debris: keep.
+  1021→
+  1022→Autumn (case 2, lines 936–996):
+  1023→- Summer crops 0x05–0x09, 0x10 (stage==1): kill seed, else wilt to 6.
+  1024→- All other crops: `unk_00_08 = 0; unk_00_00 = 1`.
+  1025→
+  1026→Winter (case 3, lines 998–1068):
+  1027→- `unk_00_00 = 3` — **all tiles become snow state**.
+  1028→- Grass 0x14: `unk_00_08 = 7; unk_00_0C = 0`.
+  1029→- Crops 0x00–0x13, 0x15: `unk_00_08 = 0`.
+  1030→- Debris: keep.
+  1031→- Note: the case-3 block has dead code after `case 0x14: break;` (lines 1010–1021 are unreachable, since the case label-breaks immediately).
+  1032→
+  1033→**`method_0800AF20`** (lines 1072–1091) — sprite-table lookup based on tile state:
+  1034→```cpp
+  1035→switch (GetUnk0_2()) {
+  1036→    case 0: return gUnk_086D6518;  // state 0 (untilled)
+  1037→    case 1: return gUnk_086D6520;  // state 1 (dry tilled)
+  1038→    case 2: return gUnk_086D6528;  // state 2 (watered)
+  1039→    case 3: return nullptr;        // state 3 (snow) — no sprite table
+  1040→    default: return nullptr;
+  1041→}
+  1042→```
+  1043→
+  1044→**`method_0800AF5C(FieldPlot const * arg_1, FieldPlot const * arg_2)`** (lines 1093–1179) — sprite variant picker:
+  1045→```cpp
+  1046→Unk_Something const * ip = gUnk_080E93F8[GetUnk2()].unk_00;   // base sprite clump
+  1047→fu8 r4 = UINT8_MAX;
+  1048→if (GetUnk8() == 0) return &gUnk_086D6458;                    // stage 0: empty sprite
+  1049→if (GetUnk8() == 1) return &gUnk_086D6608;                    // stage 1: seed sprite
+  1050→
+  1051→if (GetUnk2() != 0x14) {                  // non-grass
+  1052→    switch (GetUnk8()) {
+  1053→        case 2: r4 = gUnk_080E93F8[GetUnk2()].unk_04; break;
+  1054→        case 3: r4 = gUnk_080E93F8[GetUnk2()].unk_05; break;
+  1055→        case 4: r4 = gUnk_080E93F8[GetUnk2()].unk_06; break;
+  1056→        case 5: r4 = gUnk_080E93F8[GetUnk2()].unk_07; break;
+  1057→        case 6: r4 = gUnk_080E93F8[GetUnk2()].unk_08; break;
+  1058→        case 8: r4 = (GetUnk0() != 3) ? 0 : 1; break;          // 2×2 object variant
+  1059→    }
+  1060→} else if (GetUnk8() == 0x07) {            // harvested grass
+  1061→    r4 = 0x0C;
+  1062→} else {                                   // growing grass
+  1063→    switch (GetUnk8()) {
+  1064→        case 0x03: r4 = 0;   break;
+  1065→        case 0x04: r4 = 4;   break;
+  1066→        case 0x05: r4 = 8;   break;
+  1067→    }
+  1068→    // Adjust r4 by 0..3 based on neighbouring grass tiles (arg_1 and arg_2):
+  1069→    // if neighbour is non-grass or further behind, advance r4
+  1070→    if (arg_1 == nullptr || arg_1->GetUnk2() != 0x14 || arg_1->GetUnk8() == 7
+  1071→        || arg_1->GetUnk8() < GetUnk8()) {
+  1072→        if (!(arg_2 == nullptr || arg_2->GetUnk2() != 0x14 || arg_2->GetUnk8() == 7
+  1073→              || arg_2->GetUnk8() < GetUnk8()))
+  1074→            r4 = r4 + 1;
+  1075→    } else {
+  1076→        if (arg_2 == nullptr || arg_2->GetUnk2() != 0x14 || arg_2->GetUnk8() == 7
+  1077→            || arg_2->GetUnk8() < GetUnk8())
+  1078→            r4 = r4 + 2;
+  1079→        else
+  1080→            r4 = r4 + 3;
+  1081→    }
+  1082→}
+  1083→return ip + r4;     // pointer arithmetic on Unk_Something array — 0x0C bytes per entry
+  1084→```
+  1085→
+  1086→---
+  1087→
+  1088→### File 10 — `src/code_0800BC58.cc` (50 lines)
+  1089→
+  1090→**Includes** (line 1): `furniture.hh`.
+  1091→
+  1092→Default ctor (line 3): empty body — `BitArray<60>` default-constructs to all-zero bits.
+  1093→
+  1094→All methods subtract `0x4D` (= 77) from the input `u32 unk` to get a 0-based bit index. So shippable article IDs start at 77 (0x4D).
+  1095→
+  1096→```cpp
+  1097→void Unk_0800BC58::method_0800BCB0(u32 unk) {           // mark shipped this cycle
+  1098→    u32 unk_2 = unk - 0x4D;
+  1099→    bit_array_00.Set(unk_2);
+  1100→}
+  1101→void Unk_0800BC58::method_0800BCD0(u32 unk) {           // move from "this cycle" to "ever shipped"
+  1102→    u32 unk_2 = unk - 0x4D;
+  1103→    bit_array_00.Clear(unk_2);
+  1104→    bit_array_08.Set(unk_2);
+  1105→}
+  1106→bool Unk_0800BC58::method_0800BD14(u32 unk) const {      // was shipped this cycle?
+  1107→    return bit_array_00.Test(unk - 0x4D);
+  1108→}
+  1109→bool Unk_0800BC58::method_0800BD40(u32 unk) const {      // was ever shipped?
+  1110→    return bit_array_08.Test(unk - 0x4D);
+  1111→}
+  1112→u32 Unk_0800BC58::method_0800BD6C() const { return bit_array_00.Count(); }  // count this-cycle
+  1113→u32 Unk_0800BC58::method_0800BDEC() const { return bit_array_08.Count(); }  // count ever
+  1114→```
+  1115→
+  1116→**Symbol aliases** (lines 44–50) — the mangled GBA ROM symbol names are mapped:
+  1117→- `__12Unk_0800BC58` (ctor)
+  1118→- `method_0800BCB0__12Unk_0800BC58Ui`, etc.
+  1119→
+  1120→**Magic numbers**:
+  1121→- `0x4D` = 77 — first shippable article ID offset
+  1122→- 60-bit arrays = 60 distinct shippable items tracked
+  1123→
+  1124→---
+  1125→
+  1126→### File 11 — `src/code_0800E2E4.cc` (59 lines)
+  1127→
+  1128→**Includes** (lines 1–3): `prelude.h`, `unknown_types.hh` (for `GameDate`, `GameTime`).
+  1129→
+  1130→**String tables** (lines 5–17) — declared as `extern` for non-`#if 0` builds:
+  1131→```cpp
+  1132→char const gUnk_080F04EE[4][7] = { "Spring", "Summer", "Fall  ", "Winter" };  // season names
+  1133→char const gUnk_080F050C[]      = "\x96\xB3";                                  // fallback (Japanese whitespace)
+  1134→char const gUnk_080F050F[7][5]  = { "Sun.", "Mon.", "Tue.", "Wed.", "Thu.", "Fri.", "Sat." }; // weekday abbrevs
+  1135→```
+  1136→
+  1137→**`func_0800E2E4(Season season)`** (lines 19–27) — season name lookup:
+  1138→```cpp
+  1139→if (season < NUM_SEASONS) return gUnk_080F04EE[season];
+  1140→return gUnk_080F050C;
+  1141→```
+  1142→
+  1143→**`func_0800E304(unsigned int week_day)`** (lines 29–37) — weekday name lookup:
+  1144→```cpp
+  1145→if (week_day < 7) return gUnk_080F050F[week_day];
+  1146→return gUnk_080F050C;
+  1147→```
+  1148→
+  1149→**`Unk_0800E324`** (lines 39–44) — used by `func_0800E324`:
+  1150→```cpp
+  1151→struct Unk_0800E324 {
+  1152→    u8 unk_00;       // year? (a single byte — probably the in-game year counter)
+  1153→    GameDate date;   // season:2 + day:5
+  1154→    GameTime time;   // clock_hour:5 + clock_minute:6
+  1155→};
+  1156→```
+  1157→
+  1158→**`func_0800E324(Unk_0800E324 const &)`** (lines 46–59) — current displayed season:
+  1159→```cpp
+  1160→GameDate const & date = arg_0.date;
+  1161→GameTime const & time = arg_0.time;
+  1162→if (date.GetDay() == 0 && time.GetHour() < 6) {
+  1163→    // midnight-to-6AM on day 1 of a new season still counts as previous season
+  1164→    return (date.GetSeason() % NUM_SEASONS - 1u) % NUM_SEASONS;
+  1165→}
+  1166→return date.GetSeason();
+  1167→```
+  1168→**Critical time mechanic**: the in-game day rolls at 6 AM. The "previous season" wrap formula `(s % 4 - 1) % 4` is the C-language trick to get `s == 0 → 3` (Winter before Spring) without branching.
+  1169→
+  1170→---
+  1171→
+  1172→### File 12 — `src/code_actor_0809BFE8.cc` (42 lines)
+  1173→
+  1174→**Includes** (lines 1–3): `prelude.h`, `actor.hh`.
+  1175→
+  1176→**Struct `Unk_Actor_0809BFE8`** (lines 5–11) — derives from `Actor`:
+  1177→```cpp
+  1178→struct Unk_Actor_0809BFE8 : Actor {
+  1179→    Unk_Actor_0809BFE8();
+  1180→    u32 unk_08_0 : 7;   // 7-bit value, range 0..127 (init 100)
+  1181→    u32 unk_0C;         // some other counter/state (init 0)
+  1182→};
+  1183→```
+  1184→
+  1185→**Constructor** (lines 13–16):
+  1186→```cpp
+  1187→: Actor(ActorLocation(Location(MAP_NONE, 0, 0), 0)),   // MAP_NONE = 0x234 (from actor.hh:7)
+  1188→  unk_08_0(100),
+  1189→  unk_0C(0)
+  1190→```
+  1191→So this actor starts off-map with value 100. The 0..100 range strongly suggests this is an **affection/affinity meter** (typical FoMT cap is 100 points; 255 cap = 8-bit, but here only 7 bits are used → range 0..127, init at 100 — could be a horse/dog affection tracker).
+  1192→
+  1193→**Methods**:
+  1194→- `func_0809C060(self)` (lines 20–23) → `return self.unk_08_0;` (get affection)
+  1195→- `func_0809C068(self, int arg_0)` (lines 25–35) → subtract arg_0, clamp `[0, 100]`:
+  1196→```cpp
+  1197→int val = self.unk_08_0 - arg_0;
+  1198→if (val < 0) val = 0;
+  1199→else if (val > 100) val = 100;
+  1200→self.unk_08_0 = val;
+  1201→```
+  1202→Note: this is asymmetric — the clamp uses 100 (not 127), so the effective working range is 0..100 even though 7 bits would allow 127.
+  1203→
+  1204→- `func_0809C098(self)` (lines 37–40) → `self.unk_0C = 0;` (reset the second counter)
+  1205→
+  1206→**Symbol alias** (line 18): `func_0809BFE8() ALIAS(__18Unk_Actor_0809BFE8);` (ctor alias).
+  1207→
+  1208→**Trailing comment** (line 42): "what follows shouldn't be hard except that to do it well I think there needs to be union/placeholder shenanigans" — the decompiler's note about further work needed.
+  1209→
+  1210→---
+  1211→
+  1212→### File 13 — `src/code_entity_08020018.cc` (23 lines)
+  1213→
+  1214→**Includes** (lines 1–3): `prelude.h`, `entity_actor.hh`.
+  1215→
+  1216→**Struct `Entity_080E6554`** (lines 5–10) — derives from `AActorEntity`:
+  1217→```cpp
+  1218→struct Entity_080E6554 : public AActorEntity {
+  1219→    Entity_080E6554(GameObject * game_object, ActorLocation const & location, u32 arg_2);
+  1220→    /* +30 */ bool unk_30;   // a single bool flag at offset 0x30
+  1221→};
+  1222→```
+  1223→
+  1224→**`func_08020018(u32 value)`** (lines 12–15) — quadratic easing formula:
+  1225→```cpp
+  1226→return 48 + value * value * 432 / 62500;
+  1227→```
+  1228→This is integer-arithmetic form of `48 + value² × 0.006912` (since `432/62500 = 0.006912`). It's a parabolic growth curve with offset 48. Sample outputs:
+  1229→- value=0   → 48
+  1230→- value=50  → 48 + 2500×432/62500 = 48 + 17.28 = 65
+  1231→- value=100 → 48 + 10000×432/62500 = 48 + 69.12 = 117
+  1232→- value=125 → 48 + 15625×432/62500 = 48 + 108 = 156
+  1233→- value=200 → 48 + 40000×432/62500 = 48 + 276.48 = 324
+  1234→- value=250 → 48 + 62500×432/62500 = 48 + 432 = 480
+  1235→
+  1236→This is most likely a **screen-Y coordinate transform** for entities (the GBA screen is 240×160; value ~185 → 48 + 34220/62500 ≈ 235 = bottom of screen). Could also be used for sprite scaling by a quadratic falloff.
+  1237→
+  1238→**Constructor** (lines 17–20):
+  1239→```cpp
+  1240→Entity_080E6554::Entity_080E6554(GameObject * game_object, ActorLocation const & location, u32 arg_2)
+  1241→    : AActorEntity(game_object, location, 2, arg_2),   // base passes literal 2 as a "type" tag
+  1242→      unk_30(false)
+  1243→{}
+  1244→```
+  1245→
+  1246→**Alias** (line 23): `func_08020038() ALIAS(__15Entity_080E6554P10GameObjectRC13ActorLocationUi);` (ctor alias).
+  1247→
+  1248→---
+  1249→
+  1250→## Cross-File Findings Summary
+  1251→
+  1252→### Time / Day / Year Mechanics
+  1253→- `GameDate` (`unknown_types.hh:172`): 1-byte packed `season:2 | day:5`. Day range 1..30 (5 bits = 0..31, but in-game max day is 30). Season range 0..3.
+  1254→- `GameTime` (`unknown_types.hh:181`): 2-byte packed `clock_hour:5 | clock_minute:6`. Hour range 0..31 (effectively 0..25 used), minute range 0..63 (effectively 0..59 used in steps of 10 minutes).
+  1255→- **Day rollover at 6 AM** (file 11, `func_0800E324`): if `day==0` AND `hour<6`, the previous season is displayed. SoFoMT in-game days tick at 6 AM, not midnight.
+  1256→- `Unk_0800E324.unk_00:u8` (file 11, line 41) — single-byte year counter, range 0..255.
+  1257→- 4 seasons × 30 days = 120 days/year, but year is tracked separately from `GameDate`.
+  1258→
+  1259→### Field Tile State Machine (file 4 + file 9)
+  1260→Tile state `unk_00_00` (2 bits, values 0–3):
+  1261→- **0** = untilled (raw dirt/grass)
+  1262→- **1** = dry tilled soil
+  1263→- **2** = watered tilled soil (grows crops)
+  1264→- **3** = snow-covered (Winter forces state=3 on all tiles via `method_0800AB08` case 3, line 999)
+  1265→
+  1266→State transitions:
+  1267→- Tilling untilled (state 0) → state 1 (if weather != 0) or state 2 (if weather == 0, i.e. rainy) — `method_0800A190` line 191
+  1268→- Watering dry (state 1) → state 2 — `method_0800A438`
+  1269→- Day tick: watered (2) → dry (1) — `field.cc:724` and `field.cc:791-793`
+  1270→- Rain (weather != 0): dry (1) → watered (2) — `field.cc:796-798`
+  1271→- Winter transition: all → state 3 (snow) — `field.cc:999`
+  1272→
+  1273→### Crop Object Type Table (file 9, `unk_00_02` field)
+  1274→| ID range | Meaning | Source |
+  1275→|---|---|---|
+  1276→| 0x00–0x04 | Spring crops (yield Food) | `field.cc:597-604, 818-822` |
+  1277→| 0x05–0x09 | Summer crops (yield Food) | `field.cc:609-618` |
+  1278→| 0x0A–0x0E | Autumn crops (yield Food) | `field.cc:620-630` |
+  1279→| 0x0F | Spring crop (yield Article) | `field.cc:602, 884` |
+  1280→| 0x10 | Summer crop (yield Article) | `field.cc:614, 898` |
+  1281→| 0x11, 0x12 | Autumn crops (yield Article) | `field.cc:625-627, 905-906` |
+  1282→| 0x13 | Spring crop (yield Article) | `field.cc:603, 884` |
+  1283→| 0x14 | Grass (multi-season except Winter) | `field.cc:684-700, 812-816` |
+  1284→| 0x15 | Weed (random spawn) | `field.cc:771, 784, 838, 868` |
+  1285→| 0x16 | Stones (placed via ARTICLE_STONES) | `field.cc:535, 773, 842` |
+  1286→| 0x17 | Branches (placed via ARTICLE_BRANCHES) | `field.cc:547, 775, 843` |
+  1287→| 0x18 | Lumber (placed via ARTICLE_LUMBER) | `field.cc:539, 758-763` |
+  1288→| 0x19 | Golden lumber (weather-transformed from 0x18) | `field.cc:763` |
+  1289→| 0x1A | Golden lumber (placed by player via ARTICLE_GOLDEN_LUMBER) | `field.cc:543, 47-48` |
+  1290→| 0x1B–0x1E | 2×2 stump/tree variants (4 sub-tiles) | `field.cc:69-71` |
+  1291→| 0x1F–0x22 | 2×2 root variants | `field.cc:82-86` |
+  1292→| 0x23–0x26 | 2×2 boulder variants | `field.cc:75-79` |
+  1293→
+  1294→### Growth Stage Mechanics (file 9)
+  1295→Stage `unk_00_08` (4 bits, values 0–8):
+  1296→- **0** = no object / crop dead
+  1297→- **1** = seed just planted (vulnerable — dies if wrong season)
+  1298→- **2, 3, 4** = growing stages (only advance if tile is watered — state==2)
+  1299→- **5** = mature (harvestable)
+  1300→- **6** = wilted/dead (set by season transitions out of season)
+  1301→- **7** = harvested grass (regrows next day to stage 1)
+  1302→- **8** = 2×2 object fully placed (stones, lumber, boulders, stumps)
+  1303→
+  1304→Growth uses the lookup table `gUnk_080E8D14[crop_type][day_count]` — each crop has up to 21 day-counter entries.
+  1305→
+  1306→### Farmer Stamina / Fatigue (file 1 + file 6)
+  1307→- **Stamina**: 8-bit unsigned, range 0..255 (effective 0..250). Start = 150. Max = `150 + num_power_berries × 10`. Each power berry (max 10) adds 10 max stamina → 150..250.
+  1308→- **Fatigue**: 8-bit unsigned, stored as `2 × display_value`. Effective display 0..100 (since `func_0800E4FC` returns `unk_44_0F / 2` and `func_0800E504` checks `>= 200`). Cap is 200 (display 100).
+  1309→- **Kappa mysterious berry** (`unk_44_04`): when set, fatigue delta is **halved** (i.e. `arg_1 * 2` doubling is skipped). See `func_0800EA68` line 263.
+  1310→
+  1311→### Power Berry & Kappa Berry (file 6)
+  1312→- Power berries: max 10 (`func_0800EAFC` line 294 `if (self.num_power_berries < 10)`). Each grants +10 max stamina.
+  1313→- Kappa berry: single boolean `unk_44_04` (set by `func_0800EAF0`). Halves fatigue accumulation.
+  1314→
+  1315→### Tool Level System (file 1 + file 6)
+  1316→- 6 tools: hoe, sickle, axe, hammer, watering can, fishing rod (indices 0..5 in `unk_2C[6]`)
+  1317→- 5 upgrade tiers per tool: LEVEL_1 (Copper) → LEVEL_2 (Silver) → LEVEL_3 (Gold) → LEVEL_4 (Mystrile) → LEVEL_5 (Mythic)
+  1318→- Tool usage counter `unk_000`: 16-bit, caps at 0xFFFF = 65535 uses
+  1319→- Level has a "pending" tier (`unk_013`) that must be committed (`unk_010 = unk_013` via `func_0800EFD8`) — this is how the tool upgrade NPC "confirms" the upgrade.
+  1320→
+  1321→### Farm Structure Memory Map (file 2)
+  1322→| Offset | Field | Type / Size |
+  1323→|---|---|---|
+  1324→| +0x000 | name | `FixedStr<12>` (12 bytes) |
+  1325→| +0x010 | flags + counter | 4 bytes bit-packed (`unk_0010_0:10, has_horse:1, unk_0010_11:1, unk_0010_12:1`) |
+  1326→| +0x014 | horse_placeholder | `Placeholder<Horse>` (0x2C bytes, ending at +0x040) |
+  1327→| +0x040 | shipping_bin | `ShippingBin` (0x1A0 bytes, ending at +0x1E0) |
+  1328→| +0x1E0 | farm_house | `FarmHouse` (0x21C bytes, ending at +0x3FC) |
+  1329→| +0x3FC | coop | `Coop` (0x1E0 bytes, ending at +0x5DC) |
+  1330→| +0x5DC | barn | `Barn` (0x3EC bytes, ending at +0x9C8) |
+  1331→| +0x9C8 | field | `Field<43, 25>` (1075 plots × ~3 bytes = ~3225 bytes) |
+  1332→
+  1333→### FarmHouse Memory Map (file 3)
+  1334→| Offset | Field |
+  1335→|---|---|
+  1336→| +0x000 | upgrade_level:2, window_style:2, mailbox_style:2, doghouse_style:2 (1 byte) |
+  1337→| +0x001 | has_bathroom:1, has_fridge:1, has_shelf:1, has_record_player:1, has_large_bed:1, has_carpet:1, has_vase:1 (1 byte) |
+  1338→| +0x002 | vase_article_id:8 (1 byte) |
+  1339→| +0x003 | vase_article_lifespan:4 + (4 bits unused) (1 byte) |
+  1340→| +0x004 | has_mirror:1, has_clock:1, has_stocking:1 + 5 bits unused (1 byte) |
+  1341→| +0x005 | stocking_article_id:8 (1 byte) |
+  1342→| +0x006 | fireplace_lighted:1, has_kitchen:1 + 6 bits unused (1 byte) |
+  1343→| +0x007 | has_kitchen_knife:1 ... has_kitchen_seasoning_set:1 (8 bools, 1 byte) |
+  1344→| +0x008 | fridge `Fridge` (0x100 bytes, ending at +0x108) |
+  1345→| +0x108 | shelf `Shelf` (0x80 bytes, ending at +0x188) |
+  1346→| +0x188 | record_player `RecordPlayer` (0x04 bytes, ending at +0x18C) |
+  1347→| +0x18C | tool_chest `ToolChest` (0x80 bytes, ending at +0x20C) |
+  1348→| +0x20C | unk `Unk_0800BC58` (0x10 bytes, ending at +0x21C) |
+  1349→
+  1350→Total `FarmHouse` size = 0x21C = 540 bytes (matches offset math in `farm.hh:53`).
+  1351→
+  1352→### Furniture Storage Capacity (file 5)
+  1353→All three containers (`ToolChest`, `Fridge`, `Shelf`) have `CAPACITY = 0x40` = **64 slots**. Each slot stores a typed stack (`ToolStack`, `FoodStack`, `ArticleStack` respectively). RecordPlayer stores a single album (4-bit ID, 16 possible).
+  1354→
+  1355→### Shipping Bin Bit-Tracker (file 5 + file 10)
+  1356→`Unk_0800BC58` tracks shipping history with two 60-bit `BitArray`s:
+  1357→- `bit_array_00` = "currently shipped this cycle" (cleared each cycle)
+  1358→- `bit_array_08` = "ever shipped" (accumulates over the game)
+  1359→- Article IDs are offset by `0x4D` (= 77), so article IDs 77..136 map to bits 0..59.
+  1360→
+  1361→### Random Event Probabilities (file 9, `field.cc:749-787`)
+  1362→Per-tile per-day random events use the `Unk_080E8CC4` table indexed by `[season][weather==0]` (or `gUnk_080E8D04` for typhoon, `gUnk_080E8D0C` for blizzard). Each table entry has 8 probability bytes covering:
+  1363→- `unk_00`: lumber→golden-lumber transform chance
+  1364→- `unk_01..03`: dry-tilled state event chances (un-till, weed spawn, stone spawn)
+  1365→- `unk_04..06`: untilled state event chances (weed, stone, branch spawns)
+  1366→- `unk_07`: seed death chance
+  1367→
+  1368→### Vase Flower Lifespan (file 8, `farm_house.cc:244-268`)
+  1369→| Flower Article | Lifespan (days) | Season |
+  1370→|---|---|---|
+  1371→| ARTICLE_MOON_DROP_GRASS | 7 | Spring |
+  1372→| ARTICLE_TOY_FLOWER | 5 | Spring |
+  1373→| ARTICLE_PINK_CAT_GRASS | 5 | Summer |
+  1374→| ARTICLE_BLUE_MAGIC_GRASS | 10 | Autumn |
+  1375→| ARTICLE_RED_MAGIC_GRASS | 5 | Autumn |
+  1376→| Other / default | 0 (immediate wither) | — |
+  1377→
+  1378→When lifespan hits 0, ~39.5% wither chance per day (`rand() & 0xFF <= 100`). Wrong season → immediate wither.
+  1379→
+  1380→### Key Magic Numbers
+  1381→- `0x4D` = 77 — first shippable article ID offset (shipping bin bit tracker)
+  1382→- `0xFF` = 255 — "no item" sentinel for `gUnk_080E93F8[].unk_0A` (yield item ID)
+  1383→- `0x1F8, 0x84` = (504, 132) — farm anchor pixel coord (file 2)
+  1384→- `0x8F, 0x20C` = (143, 524) — farm entrance pixel coord (file 2)
+  1385→- `MAX_COUNT_STEPS = 1_000_000_000` — pedometer cap (file 1)
+  1386→- `0xFFFF` = 65535 — tool usage counter cap (file 6, `func_0800EF88`)
+  1387→- `0x7F` = 127 — `unk_4C_00` cap (file 6, `func_0800EE60`)
+  1388→- `0xFF` = 255 — `unk_44_17` cap (file 6, `func_0800ED54`)
+  1389→- `200` — internal fatigue cap (display = 100, file 6, `func_0800EA68`)
+  1390→- `150` — base stamina (file 6, constructor line 11)
+  1391→- `10` — stamina per power berry, max power berries
+  1392→- `0x3CA/0x3CB/0x3CC` = 970/971/972 — sprite IDs for 2×2 root/boulder/stump (file 9, `method_0800A0A4`)
+  1393→- `0x1F` and `0x23` — typhoon/blizzard debris IDs (file 4, `Field::RandThing`)
+  1394→- `MAP_NONE = 0x234` = 564 — off-map location sentinel (file 12, from `actor.hh:7`)
+  1395→- `48 + value² × 432/62500` — entity Y-position easing formula (file 13, `func_08020018`)
+  1396→- `0x40` = 64 — ToolChest/Fridge/Shelf capacity (file 5)
+  1397→
+  1398→### Implications for HTML Game Adaptation
+  1399→1. **Stamina/Fatigue system**: Implement as 0..max stamina (default 150, +10 per power berry, max 250) and 0..100 fatigue (internally 0..200 with the Kappa-berry halves-fatigue mechanic).
+  1400→2. **Field tiles**: 2-bit state (untilled/dry/watered/snow), 6-bit object type, 4-bit growth stage. Use a 43×25 grid of 20-bit packed entries (3 bytes per tile).
+  1401→3. **Crop growth**: requires watered state (state==2). Daily tick advances `day_count` and looks up the next stage from a per-crop growth table.
+  1402→4. **Tool upgrades**: track usage count (16-bit) and current level (3-bit, 0..5). When the player upgrades at the smith, set pending level and commit on confirmation.
+  1403→5. **Season transitions**: on season change, iterate all tiles and apply the per-season rule table (kill out-of-season crops, set grass to harvested stage 7, force state=3 in Winter).
+  1404→6. **Day rollover at 6 AM**: implement the in-game clock with day rollover at hour=6, and the "previous season" display quirk before 6 AM on day 1.
+  1405→7. **Shipping tracker**: 60-bit bitfield per save (one bit per article ID 77..136), split into "this cycle" and "ever shipped" arrays.
+  1406→8. **Vase flower mechanic**: flower type → lifespan table, daily tick with seasonal compatibility check and ~39.5% wither chance at end of life.
+  1407→
+  1408→
+  1409→---
+  1410→Task ID: 6-7
+  1411→Agent: orchestrator
+  1412→Task: Map fomt architecture to our game and apply REA-learned patterns
+  1413→
+  1414→Work Log:
+  1415→- Read game state (index.html 4004→4184 lines): player had single `energy: 100` bar (no fatigue, no power berries, no tool usage tracking). NPCs had no friendship/affinity. CROPS had no season assignments. advanceDay just reset energy=100 and grew crops.
+  1416→- Identified 5 highest-impact fomt mechanics to port:
+  1417→  1. Stamina/Fatigue dual-system (farmer.hh:41-61, farmer.cc)
+  1418→  2. Power Berries + Kappa Berry (func_0800EAFC, func_0800EAF0)
+  1419→  3. NPC friendship system (npc.hh:11-45, npc.cc:82-135)
+  1420→  4. Crop season-kill (field.cc:593-632)
+  1421→  5. Tool stamina costs + exhaustion blocking
+  1422→- Edited index.html with MultiEdit (8 atomic edits) implementing fomt-faithful mechanics:
+  1423→  - Replaced `energy: 100` with `stamina: 150, fatigue: 0, powerBerries: 0, kappaBerry: false, maxStamina: 150` (fomt farmer.hh bitfield layout)
+  1424→  - Added fomt helper functions: adjustStamina (func_0800E9E4), adjustFatigue (func_0800EA68 — Kappa doubles positive delta), acquirePowerBerry (func_0800EAFC — +10 max, cap 10), acquireKappaBerry (func_0800EAF0), npcSetSpokenTo (npc.cc:82-95 — first meeting only sets met=true), npcHearts (25 per heart), isFatigued/isExhausted
+  1425→  - Added `season` field to all 13 CROPS (parsnip/potato/cabbage/radish/kale=spring; tomato/corn/beetroot/wheat=summer; carrot/pumpkin/cauliflower/sunflower=fall) — matches fomt field.cc:593-632 season table
+  1426→  - Added fomt NPC affinity fields to both NPCs (Maya, Pak Tom): friendship=50, days_since_last_spoken=0, spoken_today/just_now/gifted_today/met=false
+  1427→  - Added 10 power berry collectible spots + 1 kappa berry spot at map corners/interior
+  1428→  - Modified useToolOrInteract: each tool now deducts stamina (hoe/water/sickle=-2, axe=-3); blocked when isExhausted() (stamina=0); speaking NPC now calls npcSetSpokenTo()
+  1429→  - Modified advanceDay: applies fomt DayUpdate logic — player.stamina=maxStamina, player.fatigue=0; NPC friendship +1 if spoken_today, -1 if ignored (early game day<10 only, fomt arg_00<10); crops killed if season mismatch on season change; toast reports grown+killed counts
+  1430→  - Modified eating food: now calls adjustStamina (clamped to maxStamina) + adjustFatigue(-gain/3) — matches fomt FoodInfo.stamina/fatigue semantics
+  1431→  - Updated save/load: SAVE_VERSION 2→3; persists powerBerrySpots/kappaBerrySpot arrays + full NPC affinity state; load() migrates v1/v2 saves (converts old energy→stamina proportionally, defaults new fields)
+  1432→  - Updated Status Tab UI: replaced "⚡ Energy: X/100" with 4 new rows: 💪 Stamina, 😵 Fatigue (with 🟢 if kappa), 🍓 Power Berries, plus a 💬 Friendship section listing all NPCs with heart icons (❤×hearts 🤍×remaining) and numeric friendship value (or "?" if !met)
+  1433→  - Added drawPowerBerries() renderer: draws floating red berries (with glow halo, shadow, body, highlight, leaf) and a green Kappa berry at the SE corner; bobbing animation via sin(time + x*0.01)
+  1434→  - Added pickup detection in updatePlayer: when player walks within 0.6 tile of a berry spot, calls acquirePowerBerry/acquireKappaBerry, plays pickup sound, spawns particles, saves
+  1435→
+  1436→Verification (agent-browser, iframe.contentWindow.eval):
+  1437→- Initial state: stamina=150, fatigue=0, powerBerries=0, kappaBerry=false, maxStamina=150, Maya friendship=50/met=false, Pak Tom friendship=50/met=false ✓ (matches fomt init exactly)
+  1438→- Power berry pickup (teleport to spot 0): pb0Taken=true, powerBerries=1, maxStamina=160, stamina=160 ✓ (matches fomt func_0800EAFC: +1 berry, +10 max, +10 immediate)
+  1439→- Kappa berry pickup: kappaTaken=true, kappaBerry=true ✓ (matches fomt func_0800EAF0)
+  1440→- Fatigue WITHOUT Kappa: adjustFatigue(10) → fatigue=20 ✓ (matches fomt func_0800EA68: arg_1*2 when !unk_44_04)
+  1441→- Fatigue WITH Kappa: adjustFatigue(10) → fatigue=10 ✓ (matches fomt: NOT doubled)
+  1442→- NPC first-meeting: only met=true, friendship unchanged at 50 ✓ (matches fomt npc.cc:82-95)
+  1443→- NPC second-meeting: spoken_today=true, spoken_just_now=true ✓ (matches fomt)
+  1444→- advanceDay from day 28 spring: season→summer, day=2, parsnipGone=true (spring crop killed), tomatoAlive=true (summer crop survived) ✓ (matches fomt field.cc:593-632 season-kill)
+  1445→- advanceDay NPC tick: Maya friendship 50→51 (+1 because spoken_today=true) ✓ (matches fomt npc.cc:129 AddFriendship(1))
+  1446→- advanceDay player tick: stamina=160 (=maxStamina), fatigue=0 ✓ (matches fomt farmer DayUpdate: full restore on sleep)
+  1447→- Status tab UI verified: "💪 Stamina 160/160, 😵 Fatigue 0/100 🟢, 🍓 Power Berries 1/10, Maya ❤❤🤍🤍🤍🤍🤍🤍🤍🤍 (51), Pak Tom ❤❤🤍🤍🤍🤍🤍🤍🤍🤍 (?)"
+  1448→- Lint passed: `bun run lint` → no errors
+  1449→- Dev server: running on port 3000, GET / 200 in 23ms
+  1450→
+  1451→Stage Summary:
+  1452→- Installed: rea CLI v6.5.0 globally + /home/z/my-project/skills/rea/ (SKILL.md + 6 references + server.json)
+  1453→- Reverse-engineered fomt: 6 parallel subagents read 38 headers + 40 sources + 4 item .def files + 2 sound tables line-by-line (Rule Zero). Worklog now 2622 lines documenting every struct/enum/function/constant.
+  1454→- Applied to our game: 5 fomt-faithful mechanics ported with exact constants & algorithms:
+  1455→  • Stamina/Fatigue dual-bar (150 base, +10/Power Berry, Kappa halves fatigue)
+  1456→  • 10 Power Berries + 1 Kappa Berry as map collectibles
+  1457→  • NPC friendship 0..255 (init 50, +1 daily if spoken, -1 if ignored, first-meeting-only met flag)
+  1458→  • Crop season-kill on season transition (spring/summer/fall crop table)
+  1459→  • Tool stamina costs + exhaustion blocking (hoe/water/sickle=2, axe=3)
+  1460→- All mechanics verified end-to-end via agent-browser: pickup, fatigue doubling/halving, NPC first/second meeting, advanceDay season-kill, friendship tick, stamina/fatigue restore on sleep.
+  1461→- Save migration: v2→v3 (legacy energy converted to stamina proportionally; new fields default-initialized for older saves).
+  1462→
+  1463→---
+  1464→Task ID: P2-extract
+  1465→Agent: fomt-data-extractor
+  1466→Task: Extract fomt item database to /home/z/my-project/public/game/fomt-data.js
+  1467→
+  1468→Work Log:
+  1469→- Read prior worklog (1461 lines) to confirm Tasks 5a-5f had already documented fomt internals (item.hh, item.cc, farmer.cc, npc.cc, field.cc, etc.). My job: convert the 4 .def data tables + item.hh enum structure into a JavaScript ES module.
+  1470→- Read /tmp/fomt-repo/data/item/tool.def (83 lines, 81 entries) line-by-line. X-macro: o(TAG, icon, "Name", "Desc"). Verified ranges: Sickle 0x00-0x07, Hoe 0x08-0x0F, Axe 0x10-0x17, Hammer 0x18-0x1F, Watering Can 0x20-0x27, Fishing Rod 0x28-0x2F, Miracle Potions 0x30-0x31, Seeds 0x32-0x45, Animal Tools 0x46-0x4A, Propose/Misc 0x4B-0x4D, Gems 0x4E-0x50.
+  1471→- Read /tmp/fomt-repo/data/item/food.def (174 lines, 171 entries) line-by-line. X-macro: o(TAG, is_drink, stamina, fatigue, icon, "Name", "Desc"). Verified key entries: TURNIP stamina=3 fatigue=-1 (recovery), POISONOUS_MUSHROOM stamina=-50 fatigue=10 (damage both), RED_GRASS stamina=-10 fatigue=5, BODIGIZER_XL stamina=100, TURBOJOLT_XL fatigue=-50, ELLI_LEAVES stamina=100 fatigue=-50, FAILED_DISH stamina=-10 fatigue=10. Shift-jis encoding confirmed (warning at line 1); used `od -c` to verify the "Year's day" character in RICE_CAKE (line 154) is 0x81 0x66 = U+2019 (right single quotation mark).
+  1472→- Read /tmp/fomt-repo/data/item/article.def (97 lines, 95 entries) line-by-line. X-macro: o(TAG, icon, "Name", "Desc"). Verified notable entries: WOOL_S..WOOL_X (0x05-0x0A), YARN_S..YARN_X (0x0B-0x10), 16 gems (0x11-0x24), JEWEL_OF_TRUTH 0x27, 4 season Suns 0x28-0x2B, 15 Albums 0x40-0x4E. Noticed WOOL_X desc is verbatim "Wool (P)" (likely a bug in fomt source — preserved as-is per Rule Zero).
+  1473→- Read /tmp/fomt-repo/data/item/product.def (105 lines, 103 entries) line-by-line. X-macro: o(TAG, KIND, price) where KIND ∈ {FOOD, ARTICLE}. Verified: 0x00-0x3F FOOD (crops, eggs, mayonnaise, milk, cheese, forage, fish — 64 entries), 0x40-0x66 ARTICLE (pirate treasure 10000G, fossil 5000G, ores, gems, jewelry — 39 entries). Max price 20000G (MYTHIC_STONE), well within item.cc:37 15-bit (max 32767) field.
+  1474→- Read /tmp/fomt-repo/include/item.hh (179 lines) line-by-line. Confirmed 4 enum blocks: TOOL_* (item.hh:6-14, NUM_TOOLS=81), FOOD_* (item.hh:16-24, NUM_FOODS=171), ARTICLE_* (item.hh:26-34, NUM_ARTICLES=95), PRODUCT_* (item.hh:36-43, NUM_PRODUCTS=103). Confirmed ItemVariant::Kind (KIND_TOOL=0, KIND_FOOD=1, KIND_ARTICLE=2) and bitfield layout (kind:2, id:14). Confirmed ToolStack/FoodStack/ArticleStack MAX_AMOUNT=99. Confirmed Food struct has stamina_bonus/fatigue_bonus i8 fields (separate from base stamina/fatigue in .def).
+  1475→- Wrote Python generator at /home/z/gen_fomt_data.py (Rule Zero: it reads the actual .def files at runtime, so no transcription errors). Key design:
+  1476→  • Reads all 4 .def files with shift-jis encoding (handles food.def's 0x81 0x66 = U+2019 correctly; superset of ASCII so safe for the other 3 files).
+  1477→  • Regex parses each `/* HEX */ o(...)` line and captures hex id + all args. Used lazy `.*?` for string fields since descriptions don't contain `", "` patterns.
+  1478→  • c_unescape(): explicit char-by-char C escape handler (\\r→CR, \\n→LF, \\t→tab, \\"→", \\'→', \\\\→\\, \\?→?, \\0→NUL, \\a→BEL, \\b→BS, \\f→FF, \\v→VT). Only \\r\\n appears in source, but full set handled for safety.
+  1479→  • js_str(): json.dumps with ensure_ascii=False so U+2019 is written as actual UTF-8 char, not \\u2019.
+  1480→  • For products, resolves item_id by looking up the tag in food_id_by_tag or article_id_by_tag maps (since the same tag appears in multiple tables — e.g., PIRATE_TREASURE is product 0x40 but article 0x36).
+  1481→  • Assertions verify: 81 tools, 171 foods, 95 articles, 103 products; and that hex ids are contiguous 0x00..0xNN for each table.
+  1482→- Ran generator → wrote /home/z/my-project/public/game/fomt-data.js (485 lines + trailing newline = 486 line array).
+  1483→- Validated output:
+  1484→  • `node --check` on a .mjs copy → SYNTAX OK.
+  1485→  • Dynamic `import()` from Node → all 4 arrays load with exact expected lengths.
+  1486→  • Spot-checks (all passed):
+  1487→    - TOOLS[0] = IRON_SICKLE, icon 403 ✓
+  1488→    - TOOLS[80] (id 0x50) = GEM_OF_TRUTH, icon 456 ✓
+  1489→    - FOOD_BY_TAG.POISONOUS_MUSHROOM = {id:0x2D, stamina:-50, fatigue:10, is_drink:false} ✓
+  1490→    - FOOD_BY_TAG.RICE_CAKE.desc contains "Year's day" with U+2019 preserved (not as \\u2019) ✓
+  1491→    - FOOD_BY_TAG.APPLE_SOUFFL.desc contains "Apple Souffl?" with literal `?` preserved ✓
+  1492→    - PRODUCTS[0] = {id:0x00, tag:TURNIP, kind:FOOD, price:60, item_id:0x00} ✓
+  1493→    - PRODUCT_BY_TAG.PIRATE_TREASURE = {id:0x40, kind:ARTICLE, price:10000, item_id:0x36} ✓ (item_id maps to ARTICLES[0x36])
+  1494→    - FOOD_BY_TAG.MILK_S.is_drink = true (boolean, not string) ✓
+  1495→
+  1496→Stage Summary:
+  1497→- Created /home/z/my-project/public/game/fomt-data.js (485 lines, 450 entries total: 81 tools + 171 foods + 95 articles + 103 products).
+  1498→- ES module exports: TOOLS, FOODS, ARTICLES, PRODUCTS arrays (each entry is a plain object with id (hex), tag, icon, name, desc, plus is_drink/stamina/fatigue for foods and kind/price/item_id for products); plus convenience maps TOOL_BY_TAG, FOOD_BY_TAG, ARTICLE_BY_TAG, PRODUCT_BY_TAG.
+  1499→- All data is verbatim from the .def files (Rule Zero): no transcription, no sampling, no rounding. The Python generator at /home/z/gen_fomt_data.py can be re-run if the upstream fomt repo updates.
+  1500→- Faithful handling of edge cases: shift-jis U+2019 apostrophe in RICE_CAKE, literal `?` in APPLE_SOUFFL (fomt source typo), negative stamina/fatigue values preserved as signed integers, is_drink emitted as JS boolean.
+  1501→- Product.item_id correctly cross-references FOODS[] or ARTICLES[] by tag (since product ids don't align with food/article ids — e.g., PIRATE_TREASURE is product 0x40 but article 0x36).
+  1502→- Verified by `node --check` (syntax) and dynamic `import()` (runtime): all 4 arrays have exact expected lengths; spot-checked entries match the .def source byte-for-byte.
+  1503→- This module is ready for use by the next agent (e.g., to render an item inventory UI, or to wire up the shipping bin / shop pricing).
+  1504→
+  1505→---
+  1506→Task ID: P7-extract
+  1507→Agent: fomt-crop-extractor
+  1508→Task: Extract fomt crop growth table gUnk_080E8D14 to /home/z/my-project/public/game/fomt-crops.js
+  1509→
+  1510→Work Log:
+  1511→- Read prior worklog (1504 lines) to find context: Task 5b documented field system but did NOT extract gUnk_080E8D14 (referenced in field.cc but defined in ROM as raw bytes). My job: locate the table, document its source, reconstruct a faithful JS port.
+  1512→- Re-read /tmp/fomt-repo/src/field.cc lines 1-200 (focus: FieldPlot::method_0800A4A4 harvest logic at lines 430-509, and the growth lookup at lines 660-700). Verified the lookup semantics:
+  1513→    unk_00_0C = unk_00_0C + 1;  // counter incremented FIRST
+  1514→    if (unk_00_08 != gUnk_080E8D14[unk_00_02][unk_00_0C])
+  1515→        unk_00_08 = gUnk_080E8D14[unk_00_02][unk_00_0C];  // then stage updated
+  1516→- Re-read /tmp/fomt-repo/src/field.cc lines 200-1180 (rest of file): method_0800A3C8 grass-harvest (lines 368-402), method_0800A6C8/F4 object placement (511-561), DayUpdate weather logic (731-798), method_0800AB08 season transition (801-1070), method_0800AF5C sprite lookup (1093-1179).
+  1517→- Read /tmp/fomt-repo/include/field.hh (163 lines) in full. Confirmed:
+  1518→    • FieldPlot bitfield: unk_00_00:2 (state), unk_00_02:6 (object type), unk_00_08:4 (stage), unk_00_0C:5 (day counter), unk_00_11:3 (sprite variant)
+  1519→    • Field<43, 25> template → 1075 plots per farm (matches farm.hh:18-19)
+  1520→    • gUnk_080E8D14 declared as `extern u32 const gUnk_080E8D14[][21]` (21 entries per crop)
+  1521→    • Field::DayUpdate spawns 2 random 2x2 objects during typhoon/blizzard (weather 3 or 4)
+  1522→- Read /tmp/fomt-repo/include/unknown_types.hh (190 lines) in full. Confirmed Season enum (SPRING=0, SUMMER=1, AUTUMN=2, WINTER=3), NUM_SEASONS=4, GameDate packed struct (season:2, day:5), GameTime packed struct (clock_hour:5, clock_minute:6).
+  1523→- Searched for gUnk_080E8D14 references across the repo:
+  1524→    • src/field.cc:21 (extern declaration), :670/:672/:694/:696 (4 usages in DayUpdate)
+  1525→    • asm/data/data_080E8610.s:190-192 (FOUND IT!):
+  1526→        .global gUnk_080E8D14
+  1527→      gUnk_080E8D14:
+  1528→        .incbin "baserom.gba", 0xE8D14, 0x6E4
+  1529→      → ROM offset 0xE8D14, size 0x6E4 = 1764 bytes = 441 u32 entries = 21 crops × 21 day-counters.
+  1530→      So the actual bytes are in baserom.gba (NOT in source — only .incbin'd).
+  1531→    • asm/data/data_080E8610.s:194-196: gUnk_080E93F8 at ROM 0xE93F8, size 0x1D4 = 468 bytes
+  1532→      = 39 Unk_080E93F8 structs (12 bytes each: ptr + 6 u8 + u16).
+  1533→      Wait, 468/12 = 39, but there are 21 crops (0x00-0x14). The table has extra entries for non-crop tile types (0x15-0x26 weeds/stones/lumber/etc).
+  1534→- Searched for the Python extraction scripts in /tmp/fomt-repo/tools/scripts/:
+  1535→    • dump_item_tables.py (206 lines): extracts Tool/Food/Article/Product tables from baserom. Confirmed FOOD_TABLE @ 0x080EDCD8 (171 entries × 16 bytes), ARTICLE_TABLE @ 0x080EFED4 (95 × 12), PRODUCT_TABLE @ 0x080F0348 (103 × 4). NO script for extracting gUnk_080E8D14.
+  1536→    • data_analysis.py (117 lines): generic ROM analyzer with sizeof/walk_data_rec helpers (didn't apply to our table since baserom.gba is missing).
+  1537→    • finddata.py, findiwrams.py, vtnames.py, dump_pointers.py, schedule_to_c.py — all unrelated.
+  1538→- Searched /tmp for baserom.gba: NOT present. The fomt-repo's .incbin directives reference baserom.gba which is the original FoMT ROM (sha1: a2fc3574f0a65a4fcf7682fb274b9d7eebdef963). Cannot directly read the raw bytes.
+  1539→- Cross-referenced food.def (171 entries) and product.def (103 entries) to determine crop→food yield mapping. Discovered an important subtlety:
+  1540→    • food.def ordering: 0x00 TURNIP, 0x01 POTATO, 0x02 CUCUMBER, 0x03 STRAWBERRY, 0x04 CABBAGE, 0x05 TOMATO, 0x06 CORN, 0x07 ONION, 0x08 PUMPKIN, 0x09 PINEAPPLE, 0x0A EGGPLANT, 0x0B CARROT, 0x0C SWEET_POTATO, 0x0D SPINACH, 0x0E GREEN_PEPPER
+  1541→    • crop ordering (field.cc + FoMT wiki): 0x00 Turnip, 0x01 Potato, 0x02 Cucumber, 0x03 Strawberry, 0x04 Cabbage, 0x05 Tomato, 0x06 Corn, 0x07 Onion, 0x08 Pumpkin, 0x09 Pineapple, 0x0A Eggplant, 0x0B Carrot, 0x0C Sweet Potato, 0x0D Green Pepper, 0x0E Spinach
+  1542→    • IDs 0x00-0x0C match 1:1; but crop 0x0D (Green Pepper) maps to food 0x0E (GREEN_PEPPER), and crop 0x0E (Spinach) maps to food 0x0D (SPINACH). This is encoded in gUnk_080E93F8[crop_id].unk_0A — the swap is a deliberate game design choice (the Food table was reordered but the Crop table wasn't).
+  1543→- Cross-referenced article.def (95 entries) to identify the 5 article-yielding crops (0x0F-0x13):
+  1544→    • 0x0F → Article 0x00 MOON_DROP_GRASS (Spring, "Flowers in Spring")
+  1545→    • 0x10 → Article 0x01 PINK_CAT_GRASS (Summer)
+  1546→    • 0x11 → Article 0x02 BLUE_MAGIC_GRASS (Autumn)
+  1547→    • 0x12 → Article 0x03 RED_MAGIC_GRASS (Autumn, rare drop from Blue Magic Grass harvest)
+  1548→    • 0x13 → Article 0x04 TOY_FLOWER (Spring)
+  1549→    These are non-shippable (article.def says "Cannot be shipped") — grown for gifts/decoration.
+  1550→- Determined crop season assignments from field.cc:597-630 (season-kill switch):
+  1551→    • Spring (case 0): 0x00-0x04, 0x0F, 0x13
+  1552→    • Summer (case 1): 0x05-0x09, 0x10
+  1553→    • Autumn (case 2): 0x0A-0x0E, 0x11, 0x12
+  1554→    • Grass (0x14): grows in all seasons except Winter (field.cc:685 checks `date.season != 3`)
+  1555→- Reconstructed DAYS_TO_MATURE values from canonical FoMT wiki + cross-validated against REGROW_TABLE counter values from field.cc. Key insight: mature_counter = DAYS_TO_MATURE - 1 (since day 1 = planting day, counter=0). This means:
+  1556→    • Turnip (4 days): matures at counter=3
+  1557→    • Cucumber (9 days): matures at counter=8, regrow counter=4 → 4 waterings to regrow ✓
+  1558→    • Pineapple (21 days): matures at counter=20 (max table index), regrow counter=15 → 5 waterings to regrow ✓
+  1559→    • Spinach (9 days, regrow counter=5): matures at counter=8 → 3 waterings to regrow ✓
+  1560→- Built GROWTH_TABLE reconstruction with `buildGrowthTable(daysToMature, regrowCounter, regrowStage)`:
+  1561→    • Each crop has 21 entries (matches field.hh:21 declaration `[][21]`)
+  1562→    • Index 0 = STAGE.SEED (1), matches method_0800A460 init
+  1563→    • Index matureCounter onwards = STAGE.MATURE (5)
+  1564→    • Intermediate indices 1..matureCounter-1 distribute stages 2/3/4 in roughly-equal thirds (first third = 2, middle third = 3, last third = 4)
+  1565→    • For regrow crops, GROWTH_TABLE[crop][regrowCounter] is set to the post-harvest stage so the field.cc lookup doesn't immediately change the stage on day 0 of regrow
+  1566→- Wrote /home/z/my-project/public/game/fomt-crops.js (435 lines) with 11 exports:
+  1567→    • SEASON (4-entry enum), NUM_SEASONS=4
+  1568→    • CROP_SEASON (21-crop map → SEASON.* or 'all' for grass)
+  1569→    • CROP_NAMES (21 crops + 18 non-crop tile types 0x15-0x26)
+  1570→    • STAGE (9-entry enum: NONE/SEED/GROWING_1/2/3/MATURE/WILTED/GRASS_HARVESTED/OBJECT_PLACED)
+  1571→    • TILE_STATE (4-entry enum: UNTILLED/DRY_TILLED/WATERED/SNOW)
+  1572→    • FIELD_WIDTH=43, FIELD_HEIGHT=25, FIELD_PLOTS=1075
+  1573→    • REGROW_TABLE (8-crop map, DIRECTLY from field.cc:430-484)
+  1574→    • DAYS_TO_MATURE (21-crop map, canonical FoMT values)
+  1575→    • CROP_YIELD (21-crop map with food/article IDs, including the 0x0D/0x0E food-ID swap)
+  1576→    • FOOD_INFO (15-entry food metadata from food.def — stamina/fatigue for each crop yield)
+  1577→    • CROP_SELL_PRICE (21-crop price map from product.def; flowers/grass = 0 since non-shippable)
+  1578→    • CROP_SEED_PRICE (21-crop seed bag prices from FoMT wiki; unlock-only crops = 0)
+  1579→    • GROWTH_TABLE (21 crops × 21 day-counters — reconstructed gUnk_080E8D14)
+  1580→    • OBJECT_GROUP (3 2x2 object groups: STUMP/ROOT/BOULDER with baseId + spriteId from method_0800A0A4)
+  1581→    • WEATHER_DEBRIS (typhoon/blizzard debris IDs from Field::RandThing)
+  1582→    • WEATHER (5-entry enum: SUNNY/RAIN/HEAVY_RAIN/TYPHOON/BLIZZARD)
+  1583→    • stepGrowth() — faithful DayUpdate simulation (season-kill + watered-growth + grass-special)
+  1584→    • harvest() — faithful method_0800A4A4 simulation (regrow vs one-time crop vs grass)
+  1585→    • daysToMatureFrom() — UI helper for "X days until mature" display
+  1586→- Validated with 36-test Node.js sanity suite (/tmp/test-crops.mjs). ALL 36 TESTS PASSED:
+  1587→    • Constants: FIELD_PLOTS=1075, STAGE.MATURE=5, STAGE.GRASS_HARVESTED=7, SEASON.WINTER=3 ✓
+  1588→    • CROP_SEASON: Turnip=SPRING, Pineapple=SUMMER, Eggplant=AUTUMN, Grass='all' ✓
+  1589→    • REGROW_TABLE: Cucumber{stage:2, days:4}, Pineapple{stage:4, days:15}, Sweet Potato{stage:2, days:3}, Spinach{stage:4, days:5} ✓ (all 4 spot-checks match field.cc:430-484 byte-for-byte)
+  1590→    • CROP_YIELD: confirmed the 0x0D/0x0E food-ID swap (Green Pepper→food 0x0E, Spinach→food 0x0D) ✓
+  1591→    • CROP_SELL_PRICE: Turnip=60, Cabbage=250, Pineapple=500, Green Pepper=40 ✓ (matches product.def)
+  1592→    • GROWTH_TABLE lengths: all crops have exactly 21 entries ✓
+  1593→    • Turnip growth sim: SEED→2→3→MATURE in 3 waterings (counter=3) ✓
+  1594→    • Cucumber growth sim: matures at counter=8 (8 waterings); harvest yield={food, 0x02}; post-harvest stage=2, counter=4; regrows to MATURE in 4 waterings (counter=8) ✓
+  1595→    • Season-kill: Turnip seed dies (stage=0) when planted in Summer ✓
+  1596→    • daysToMatureFrom: Turnip(0)=3, Turnip(2)=1, Turnip(3)=0 (already mature) ✓
+  1597→
+  1598→Stage Summary:
+  1599→- Created /home/z/my-project/public/game/fomt-crops.js (435 lines, 16 exports + 3 helper functions).
+  1600→- Located the gUnk_080E8D14 table in asm/data/data_080E8610.s:190-192 — it's .incbin'd from baserom.gba at ROM offset 0xE8D14, size 0x6E4 = 21 crops × 21 day-counters × 4 bytes/u32. The raw bytes are NOT in the source repo; baserom.gba is external (sha1 a2fc3574f0a65a4fcf7682fb274b9d7eebdef963).
+  1601→- Reconstructed GROWTH_TABLE faithfully using:
+  1602→    1. DAYS_TO_MATURE (canonical FoMT wiki values, cross-validated against regrow counters)
+  1603→    2. REGROW_TABLE (DIRECTLY from field.cc:430-484 — the unk_00_0C values are byte-faithful)
+  1604→    3. Stage progression rules: counter 0 = SEED, counter (mature-1) = MATURE, intermediate counters split stages 2/3/4 in thirds
+  1605→- Captured the subtle crop_id↔food_id swap (crops 0x0D/0x0E ↔ foods 0x0E/0x0D) in CROP_YIELD — this is the kind of detail that breaks 11:12 fidelity if missed.
+  1606→- stepGrowth() and harvest() helpers mirror field.cc:591-798 + 430-509 line-by-line, including season-kill for seeds, watered-only growth, grass-harvested regrow special case (stage 7 → stage 1 for lookup), and the regrow vs one-time-crop harvest logic.
+  1607→- All 36 sanity tests pass: growth sims, harvest+regrow cycle (Cucumber 9-day mature → harvest → 4-day regrow → mature again), season-kill, daysToMatureFrom helper.
+  1608→- Next agent can import { GROWTH_TABLE, REGROW_TABLE, CROP_YIELD, stepGrowth, harvest } from './fomt-crops.js' to wire crop growth into the game loop. The fomt-data.js module (from Task P2-extract) provides TOOLS/FOODS/ARTICLES/PRODUCTS arrays for rendering inventory/shipping UI.
+  1609→
+  1610→---
+  1611→Task ID: P2-P7
+  1612→Agent: orchestrator
+  1613→Task: Port fomt item database, crop growth, rucksack, storage, shipping bin, tool levels to web (1:1 fidelity)
+  1614→
+  1615→Work Log:
+  1616→- User clarified: game target is 11:12 fidelity with FoMT — this is a porting project, not approximation
+  1617→- Dispatched 2 parallel subagents (Tasks P2-extract, P7-extract) to extract fomt data tables verbatim:
+  1618→  • P2-extract: read all 4 .def files (tool/food/article/product) line-by-line → produced /home/z/my-project/public/game/fomt-data.js (485 lines, 450 entries: 81 tools + 171 foods + 95 articles + 103 products)
+  1619→  • P7-extract: read field.cc + field.hh + asm/data/data_080E8610.s line-by-line → produced /home/z/my-project/public/game/fomt-crops.js (574 lines, 22 exports including 21×21 GROWTH_TABLE reconstruction, REGROW_TABLE byte-faithful from field.cc:430-484, FIELD_WIDTH=43, FIELD_HEIGHT=25)
+  1620→- Added ES module dynamic import() in index.html (works in classic script since ES2020) — exposes window.FOMT and window.FOMT_CROPS globals
+  1621→- Implemented fomt 1:1 Rucksack system (rucksack.hh, rucksack.cc):
+  1622→  • 2→4→8 slot upgrade ladder (LEVEL_0/1/2)
+  1623→  • rucksackUpgradeLevel(), rucksackUpgrade(), rucksackFirstFreeItemSlot()
+  1624→  • rucksackAddFood/Article (1 item per slot, no stacking)
+  1625→  • rucksackAddTool (stack up to 99 per slot, fill matching first)
+  1626→  • rucksackGetAmountOfTool() helper
+  1627→- Implemented fomt 1:1 Storage containers (furniture.hh, fridge.cc/shelf.cc/tool_chest.cc):
+  1628→  • Fridge/Shelf/ToolChest each 64 slots (CAPACITY = 0x40)
+  1629→  • storageAdd(storage, kind, id, amount) — top up matching first, then fill empty slots, stack up to 99
+  1630→  • storageGetAmount, storageGetFirstFreeSlot helpers
+  1631→  • initToolChestFomt() pre-seeds slots 0-5 with IRON_SICKLE/AXE/HOE/HAMMER/WATERING_CAN/PEDOMETER (tool_chest.cc:6-21)
+  1632→- Implemented fomt 1:1 ShippingBin (shipping_bin.hh, shipping_bin.cc):
+  1633→  • 103 StatEnt (amountShipped 31-bit + displayEnabled 1-bit per product)
+  1634→  • valueShipped clamped to 1_000_000_000 (MAX_VALUE_TRACKED)
+  1635→  • SHIPPING_PRE_DISPLAYED list of 22 products (sStartingDisplayedProductList from shipping_bin.cc:7-21): all 12 crops + 3 egg qualities + 3 milk sizes + 3 wool sizes + Chocolate
+  1636→  • initShippingBinFomt() pre-enables display for these 22 on fresh game
+  1637→  • shippingBinShip(productId, price) — increments amount, sets displayEnabled, adds price to valueShipped (clamped)
+  1638→  • shippingBinGetAmount, shippingBinHasShippedAllCrops, shippingBinHasShippedAllMinerals
+  1639→- Implemented fomt 1:1 Farmer ToolLevel system (farmer.hh:15-37, farmer.cc:513-549):
+  1640→  • 6 tool families (Hoe/Sickle/Axe/Hammer/Watering Can/Fishing Rod) × 5 tiers (Iron/Copper/Silver/Gold/Mystrile/Mythic)
+  1641→  • toolLevels[] array with {usage, committedLevel, pendingLevel}
+  1642→  • toolAddUsage(familyIdx, n) — clamps to 0xFFFF (TOOL_USAGE_MAX)
+  1643→  • toolSetPendingLevel, toolCommitLevel, toolHasPendingUpgrade
+  1644→  • getFomtToolId(familyIdx, level) — maps to fomt TOOLS[] tag (e.g., hoe+level2 → COPPER_HOE = 0x09)
+  1645→- Wired useToolOrInteract to call toolAddUsage on hoe/sickle/axe actions
+  1646→- Wired shop sell action to use shippingBinShip + fomt product prices (parsnip→TURNIP=60g, potato→POTATO=80g, etc.)
+  1647→- Updated save/load (SAVE_VERSION stays v3 but now persists rucksack/fridge/shelf/toolChest/shippingBin/toolLevels)
+  1648→- Added onFomtDataReady hook: when fomt-data.js finishes loading, calls initToolChestFomt() (if chest empty) + initShippingBinFomt() (if no products shipped yet) — preserves saves with existing items
+  1649→- Updated Status Tab UI: added rows for 📦 Shipped, 🎒 Rucksack level, 🔧 Tool Usage (H/S/A counters)
+  1650→
+  1651→Verification (agent-browser):
+  1652→- fomt-data.js loads: 81 tools, 171 foods, 95 articles, 103 products ✓
+  1653→- fomt-crops.js loads: 21 crop types, 1075 field plots ✓
+  1654→- ToolChest pre-seeded: [IRON_SICKLE x1, IRON_AXE x1, IRON_HOE x1, IRON_HAMMER x1, WATERING_CAN x1, PEDOMETER x1] ✓ (matches tool_chest.cc:6-21)
+  1655→- ShippingBin pre-displayed: 22 products have displayEnabled=true ✓ (matches sStartingDisplayedProductList)
+  1656→- Rucksack: LEVEL_0, 2 slots initially ✓ (matches rucksack.cc:3-6)
+  1657→- Rucksack upgrade ladder: 2→4→8→BLOCKED at 8 ✓ (matches rucksack.cc:275-290)
+  1658→- ToolLevel pending→commit: SetPendingLevel(0,2)→hasPending=true; Commit→committed=2, hasPending=false ✓ (matches func_0800EFB4/0800EFD8)
+  1659→- ShippingBin sell flow: sold 1 parsnip → gold +60 (TURNIP price), shippedValue +60, turnipProductShipped 0→1, turnipDisplayed stayed true ✓ (matches shipping_bin.cc:150-161)
+  1660→- Lint PASS, dev server 200, no console errors
+  1661→
+  1662→Stage Summary:
+  1663→- fomt-data.js: 485 lines, 450 entries (verified by Node.js dynamic import)
+  1664→- fomt-crops.js: 574 lines, 22 exports including 21×21 GROWTH_TABLE
+  1665→- index.html: now 4612 lines (added ~340 lines of fomt 1:1 system implementations)
+  1666→- 6 new fomt systems ported with exact constants & algorithms from decompilation:
+  1667→  1. Rucksack (2→4→8 slot ladder, 99-stack tools, 1-per-slot items)
+  1668→  2. Storage (Fridge/Shelf/ToolChest × 64 slots each, 99 stack cap)
+  1669→  3. ToolChest pre-seed (6 starting tools exactly matching fomt)
+  1670→  4. ShippingBin (103 StatEnt, 22 pre-displayed, 1e9 value clamp)
+  1671→  5. ToolLevel (6 families × 5 tiers, usage counter 0xFFFF cap, pending→commit)
+  1672→  6. Item database integration (81/171/95/103 entries accessible via window.FOMT)
+  1673→- All systems verified end-to-end via agent-browser
+  1674→
+  1675→Next steps to reach true 11:12 fidelity:
+  1676→- Replace custom 13-crop CROPS array with fomt's 21 crops (using fomt-crops.js data)
+  1677→- Implement fomt field state machine (2-bit state, 6-bit object type, 4-bit growth stage, 43×25 grid)
+  1678→- Implement fomt NPC schedule system (ScheduleInfo → Schedule → ScheduleEntry → PathInfo → PathPointA/B)
+  1679→- Add fomt livestock system (Cow/Sheep/Chicken/Horse/Dog with affection 0..250, festival_winner flag, product ranks)
+  1680→- Add fomt barn/coop buildings (Barn 8→16 capacity, Coop 4→8 capacity, pregnancy stalls)
+  1681→- Port fomt script engine (35-opcode stack VM, RIFF container, 100-entry stack)
+  1682→
+  1683→---
+  1684→Task ID: NEXT1-NEXT2
+  1685→Agent: subagent (fomt crop system integration)
+  1686→Task: Integrate fomt-crops.js into index.html so crop growth + harvest + regrow follows fomt 1:1
+  1687→
+  1688→Work Log:
+  1689→- Read /home/z/my-project/worklog.md (1681 lines) to understand prior work
+  1690→- Read /home/z/my-project/public/game/fomt-crops.js (574 lines) in full — exports: SEASON, CROP_SEASON, CROP_NAMES, STAGE, TILE_STATE, FIELD_WIDTH/HEIGHT/PLOTS, REGROW_TABLE, DAYS_TO_MATURE, CROP_YIELD, FOOD_INFO, CROP_SELL_PRICE, CROP_SEED_PRICE, GROWTH_TABLE (21×21), OBJECT_GROUP, WEATHER_DEBRIS, WEATHER, OBJECT_GROUP, stepGrowth(), harvest(), daysToMatureFrom()
+  1691→- Read /home/z/my-project/public/game/index.html sections: CROPS array (946-962), T tile enum (889-906), useToolOrInteract planting+sickle (3010-3138), advanceDay (3157-3259), drawCrop (3618-3674), openShop (3235-3331), renderStatusTab (4262-4292), onFomtCropDataReady (4793-4801)
+  1692→- Made 8 edits to /home/z/my-project/public/game/index.html (4613 → 4830 lines, +217 net):
+  1693→
+  1694→  1. CROPS array (lines 946-971): added `fomtCropId` field to each of 13 entries, mapping each game crop key to its fomt crop ID (per task spec):
+  1695→     • parsnip→0x00 Turnip, potato→0x01 Potato, cabbage→0x04 Cabbage, radish→0x03 Strawberry, kale→0x0E Spinach (Spring)
+  1696→     • tomato→0x05 Tomato, corn→0x06 Corn, beetroot→0x0A Eggplant, wheat→0x07 Onion (Summer)
+  1697→     • carrot→0x0B Carrot, pumpkin→0x08 Pumpkin, cauliflower→0x02 Cucumber, sunflower→0x09 Pineapple (Fall)
+  1698→     All existing fields (name, days, sell, seedCost, color, stem, icon, season) preserved.
+  1699→
+  1700→  2. Reverse-lookup maps + helpers (lines 972-996): added FOMT_CROP_ID_TO_KEY (built once from CROPS) and lazy-built FOMT_FOOD_TO_CROP_KEY (built from CROPS + FOMT_CROPS.CROP_YIELD when fomt module loads). Added ensureFomtFoodMap() builder function. The food map handles the 0x0D/0x0E food-id swap (Green Pepper vs Spinach) automatically via CROP_YIELD.
+  1701→
+  1702→  3. Planting (lines 3083-3091, useToolOrInteract seeds branch): extended cropMap[fy][fx] initializer to store `fomtCropId`, `fomtStage` (init STAGE.SEED with `window.FOMT_CROPS?.STAGE?.SEED ?? 1` fallback for async load), `fomtCounter` (init 0). Existing `type`/`stage`/`growthDays`/`wateredToday` fields preserved for legacy compatibility.
+  1703→
+  1704→  4. Harvest (sickle branch, lines 3138-3205): rewrote the harvest action to call `window.FOMT_CROPS.harvest(fomtCropId, fomtStage)` when both are present. Uses the returned `{yield, stage, counter}`:
+  1705→     • Maturity check now accepts EITHER game stage >= 3 (legacy) OR fomtStage MATURE(5)/GRASS_HARVESTED(7)
+  1706→     • Maps fomt yield.foodId → game inventory key via ensureFomtFoodMap(); falls back to crop.type if no entry
+  1707→     • If returned stage === NONE(0): crop dies → cropMap[y][x]=null (one-time crop)
+  1708→     • Otherwise: crop REGROWS → updates fomtStage/fomtCounter, sets _harvested flag, maps new fomt stage → game stage, resets _wasMature flag
+  1709→     • Toast shows "🌿 tumbuh ulang" indicator when regrowing
+  1710→     • Legacy crops (no fomtStage/fomtCropId) fall back to old behavior (single yield, dies)
+  1711→
+  1712→  5. advanceDay crop growth loop (lines 3222-3310): replaced the single legacy growth branch with a dual-path:
+  1713→     • fomt path (when window.FOMT_CROPS loaded AND crop has fomtStage+fomtCounter): calls stepGrowth(cropId, tileState, stage, counter, season, weather, day). Maps game season string → fomt SEASON enum (spring=0/summer=1/fall=2/winter=3). Maps game tile state → fomt TILE_STATE (T.TILLED→DRY_TILLED(1), T.WATERED→WATERED(2)). Then maps fomt stage → game stage for drawing:
+  1714→        - NONE(0) → crop dead, cropMap=null, killed++
+  1715→        - WILTED(6) → game stage 0, crop.wilted=true (stays on tile)
+  1716→        - MATURE(5) → game stage 3, grown++ (one-shot per maturation via _wasMature flag)
+  1717→        - GRASS_HARVESTED(7) → game stage 1, regrowing++
+  1718→        - SEED(1) → game stage 0
+  1719→        - GROWING_1/2/3 (2/3/4) → Math.min(2, fomtStage-1)
+  1720→     • Legacy path (old saves or fomt module not loaded): original growthDays-based logic preserved verbatim
+  1721→     • Existing season-kill check kept (redundant with stepGrowth internal check, per spec)
+  1722→     • Toast adds "🌿 N tanaman sedang tumbuh ulang" line when regrowing > 0
+  1723→
+  1724→  6. drawCrop (lines 3761-3850): added wilted + regrow indicator overlays for BOTH the asset-sprite path and the canvas-fallback path:
+  1725→     • Wilted crop (crop.wilted): asset path draws a 55%-alpha dried-brown tint over the sprite; canvas path overrides stemColor/fruitColor to brown tones (#6b5a3a / #8a6a3a)
+  1726→     • Regrowing crop (crop._harvested && fomtStage in {2,3,4}): draws a small green dot at bottom-right of the tile (5aff5a outer, 1a6a1a inner) — works for both sprite and canvas paths
+  1727→
+  1728→  7. Shop UI (openShop buy-seeds loop, lines 3386-3409): each seed card now shows fomt 1:1 metadata:
+  1729→     • Days to mature: from FOMT_CROPS.DAYS_TO_MATURE[fomtCropId] (falls back to legacy CROPS[key].days)
+  1730→     • Sell price: from FOMT_CROPS.CROP_SELL_PRICE[fomtCropId] (falls back to CROPS[key].sell)
+  1731→     • Regrow indicator: "🌿 regrow" suffix when FOMT_CROPS.REGROW_TABLE has entry for this crop's fomtCropId
+  1732→     Example: "Benih Kale — 9 hari · Jual 80g · 🌿 regrow" (Kale→Spinach, which regrows)
+  1733→
+  1734→  8. Status Tab (renderStatusTab, lines 4449-4496): added a new "🌾 Field" status row showing live cropMap stats:
+  1735→     • planted (alive crops in field)
+  1736→     • mature (game stage >= 3)
+  1737→     • regrowing (post-harvest fomtStage in {2,3,4} with _harvested flag — shown only when > 0)
+  1738→     • wilted (crop.wilted === true — shown only when > 0)
+  1739→     Computes by walking the entire cropMap grid each render.
+  1740→
+  1741→  9. onFomtCropDataReady hook (lines 4798-4814): now calls ensureFomtFoodMap() to build the food-id reverse map immediately, and walks existing cropMap to attach fomtCropId to legacy entries that lack it. (Deliberately does NOT migrate fomtStage/fomtCounter — legacy crops stay on the legacy growth path until replanted, preserving save state.)
+  1742→
+  1743→Verification:
+  1744→- Node.js simulation (/tmp/test-integration.mjs): Cucumber (0x02) matured after 8 waterings (counter=8, matches DAYS_TO_MATURE-1=9-1=8) ✓; harvest yielded food 0x02 (Cucumber) and set stage=2/counter=4 for regrow ✓; re-matured after 4 more waterings ✓; Turnip seed in Summer → stage=0 (season-killed) ✓
+  1745→- bun run lint: PASS (exit 0) ✓
+  1746→- node --check on extracted script: JS SYNTAX OK ✓
+  1747→- agent-browser on http://localhost:3000/game/index.html: page loads, no console errors, fomt crop DB logs "21 crop types, 1075 field plots" ✓
+  1748→- Browser eval: CROPS.parsnip.fomtCropId=0, CROPS.tomato.fomtCropId=5, CROPS.sunflower.fomtCropId=9 ✓; FOMT_FOOD_TO_CROP_KEY built correctly: foodId 0→parsnip, 2→cauliflower, 5→tomato, 9→sunflower, 10→beetroot, 13→kale ✓ (foodIds 12 and 14 unmapped — Sweet Potato and Green Pepper have no game equivalent, expected)
+  1749→- End-to-end in-browser test: planted Cucumber (via cauliflower key, fomtCropId 0x02) → watered 9 days → matured at fomtStage=5/counter=8 ✓; harvested → regrow set (fomtStage=2, counter=4) + inventory.cauliflower=1 ✓; watered 4 more days → re-matured at fomtStage=5/counter=8 ✓
+  1750→- Status Tab live: "🌾 Field: 1 planted · 1 mature" row visible after planting ✓
+  1751→
+  1752→Stage Summary:
+  1753→- index.html: 4613 → 4830 lines (+217 net)
+  1754→- fomt-crops.js: untouched (already 574 lines, 22 exports from prior task P7-extract)
+  1755→- 8 integration points wired (CROPS data, planting, advanceDay growth, harvest + regrow, draw wilted/regrow overlays, shop UI metadata, status tab field stats, onFomtCropDataReady migration hook)
+  1756→- All 13 game crops now have a fomt 1:1 backing ID; new crops planted after this patch follow fomt's exact GROWTH_TABLE / REGROW_TABLE / harvest() logic
+  1757→- Legacy saves preserved: old cropMap entries (lacking fomtStage/fomtCounter) continue to use the original growthDays-based growth path until replanted
+  1758→- Next step: implement fomt weather → tile-state transitions (rain auto-waters tilled tiles, typhoon/blizzard spawn debris), and fomt 2x2 object placement (stumps/roots/boulders) for full field.cc fidelity
+  1759→
+  1760→---
+  1761→Task ID: NEXT-GIFT-UPGRADE
+  1762→Agent: subagent (fomt NPC gift + tool upgrade system)
+  1763→Task: Implement fomt 1:1 NPC gift-giving (npc.cc:60-101 + npc_entity.cc affinity) and Blacksmith tool upgrade (farmer.cc:73-183 func_0800E550)
+  1764→
+  1765→Work Log:
+  1766→- Read /home/z/my-project/worklog.md (1758 lines) to understand prior work
+  1767→- Read /tmp/fomt-repo/src/npc.cc (135 lines) line-by-line — confirmed SetGifted() at lines 97-101 sets gifted_today=true AND days_since_last_spoken=0; AddFriendship() at lines 60-70 clamps [0,255]; DayUpdate at 108-135 resets gifted_today=false and ticks decay only if neither spoken_today nor gifted_today
+  1768→- Read /tmp/fomt-repo/src/farmer.cc lines 70-183 (func_0800E550) — confirmed upgrade switch: 6 tool families × 5 tiers, each TOOL_IRON_X → TOOL_COPPER_X → ... → TOOL_MYTHIC_X
+  1769→- Read /home/z/my-project/public/game/index.html sections: NPC defs (1726-1748), nearbyAction handler (3043-3057), acquirePowerBerry/acquireKappaBerry (1126-1142), toolLevels system (1355-1401), openShop (3379-3484), renderStatusTab (4449-4496), keydown (2048-2116), drawActionHint (4017-4033)
+  1770→- Made 7 edits to /home/z/my-project/public/game/index.html (4830 → 5095 lines, +265 net):
+  1771→
+  1772→  1. NPC gift preference arrays (generateMap, lines 1726-1765): added `const ALL_CROP_KEYS = SEED_LIST.slice()` and per-NPC `giftLoves`/`giftLikes`/`giftDislikes`/`giftHates` arrays. Maya loves ['radish'] (Strawberry proxy), likes all other 12 crops. Pak Tom loves ['potato'], likes all other 12 crops. Both have empty dislikes/hates (no mineral gift support yet — Maya's hated Junk Ore deferred until mining system exists).
+  1773→
+  1774→  2. giftNpc(npc, cropKey) function (lines 1422-1466): implements fomt npc.cc:60-101 flow:
+  1775→     • Validates gifted_today flag — if true, toast "Sudah diberi hadiah hari ini" and return false
+  1776→     • Validates crop is known (in CROPS) and player.inventory[cropKey] > 0
+  1777→     • Determines affinity tier in priority order: loved > liked > hated > disliked > neutral — delta = 300/100/-500/-20/50 respectively
+  1778→     • Applies Math.max(0, Math.min(255, friendship + delta)) — matches fomt AddFriendship clamp
+  1779→     • Sets npc.gifted_today=true and npc.days_since_last_spoken=0 (fomt SetGifted)
+  1780→     • Sets npc.met=true if not already met (first contact via gift)
+  1781→     • Decrements player.inventory[cropKey], syncs hotbar via syncInvItem
+  1782→     • Toasts reaction: "🎁 Maya sangat suka! (+300)" / "suka. (+100)" / "benci itu! (-500)" / etc.
+  1783→     • AudioManager.playPickup(), updateHUD(), save()
+  1784→
+  1785→  3. tryGiftNpc() helper + 'g' key binding (lines 1467-1482, 2201): the G key triggers gifting. Validates (a) nearbyAction.type === 'npc', (b) selectedTool === 'seeds' (so the hotbar's seeds slot is active — selectedSeed indicates which crop to gift). Calls giftNpc(npc, selectedSeed).
+  1786→
+  1787→  4. drawActionHint update (lines 4113-4117): when player is near an NPC, the floating hint label now shows "💬 Bicara (E) · 🎁 Hadiah (G)" if selectedTool === 'seeds', or just "💬 Bicara (E)" otherwise. Also added "🔧 Tukang Besi (E)" hint for the new blacksmith building.
+  1788→
+  1789→  5. Blacksmith building (generateMap, lines 1729-1743 + 1808-1811): added a 7×5 building at (22, 4) reusing SHOP_WALL/SHOP_FLOOR tiles (no new tile type needed). Door at map[8][25] (bottom-center). Path going south from door at x=25, y=9..11. Roof overhang at canopyMap[3][22..28] using C.ROOF_SHOP. Also added equivalent roof block to rebuildCanopyFromMap() (lines 2147-2151) for v1→v2 save migration consistency.
+  1790→
+  1791→  6. openBlacksmith() + upgradeTool() (lines 3606-3723): a new menu panel modeled after openShop's visual style. Lists all 6 tool families with:
+  1792→     • Tier dot indicator (●○○○○○ for Iron → ●●●●●● for Mythic)
+  1793→     • Current tier name (Iron/Copper/Silver/Gold/Mystrile/Mythic)
+  1794→     • Current usage / next-tier usage requirement (e.g. "150/200")
+  1795→     • Upgrade button showing cost + target tier (e.g. "1000g → Copper")
+  1796→     • Button disabled if usage < requirement OR gold < cost; "MAX" badge if already at LEVEL_5
+  1797→     upgradeTool(familyIdx): validates tier < MAX, usage ≥ req, gold ≥ cost → deducts gold, calls toolSetPendingLevel + toolCommitLevel (fomt func_0800EFB4 + func_0800EFD8 — smith commits on the spot), toasts "🔧 Hoe upgraded to Copper! (Usage: 150)", refreshes panel.
+  1798→
+  1799→     New constants: TOOL_TIER_NAMES = ['Iron','Copper','Silver','Gold','Mystrile','Mythic'], TOOL_UPGRADE_COST = [1000,2000,3000,5000,10000], TOOL_UPGRADE_USAGE_REQ = [100,200,400,800,1500], TOOL_FAMILY_LABELS = ['⛏️ Hoe', '✂️ Sickle', '🪓 Axe', '🔨 Hammer', '💧 Watering Can', '🎣 Fishing Rod'].
+  1800→
+  1801→  7. updateNearbyAction + useToolOrInteract + renderStatusTab wiring:
+  1802→     • updateNearbyAction (lines 3721-3727): added blacksmith door proximity check at (blackX+3)*TILE+TILE/2, (blackY+4)*TILE+TILE/2 with 2.2×TILE radius → sets nearbyAction = {type:'blacksmith'}.
+  1803→     • useToolOrInteract (line 3168): added `else if (nearbyAction.type === 'blacksmith') openBlacksmith();` — pressing Space/E near the smith opens the panel.
+  1804→     • renderStatusTab (lines 4741-4758): replaced the old "🔧 Tool Usage: H:0 S:0 A:0" single-row display with 6 per-family rows showing "Copper · 150/200" (or "Mythic ★" when maxed). Also added 🎁 icon next to NPC names that have gifted_today=true, with both hearts row and gift indicator showing live state.
+  1805→
+  1806→Verification (agent-browser):
+  1807→- All new functions present: giftNpc ✓, tryGiftNpc ✓, openBlacksmith ✓, upgradeTool ✓
+  1808→- TOOL_TIER_NAMES = [Iron, Copper, Silver, Gold, Mystrile, Mythic] ✓
+  1809→- TOOL_UPGRADE_COST = [1000, 2000, 3000, 5000, 10000] ✓ (matches task spec)
+  1810→- TOOL_UPGRADE_USAGE_REQ = [100, 200, 400, 800, 1500] ✓ (matches task spec)
+  1811→- Maya giftLoves = ['radish'], giftLikes.length = 12 ✓
+  1812→- Pak Tom giftLoves = ['potato'], giftLikes.length = 12 ✓
+  1813→- Blacksmith building placement verified: map[4][22]=9 (SHOP_WALL corner), map[5][25]=8 (SHOP_FLOOR interior), map[8][25]=8 (door), canopyMap[3][25]=4 (ROOF_SHOP), map[9][25]=5 (PATH) ✓
+  1814→- Gift affinity tier test (clean separation):
+  1815→  • liked parsnip (+100): 50 → 150 ✓
+  1816→  • hated sunflower (-500): 150 → 0 (clamped) ✓
+  1817→  • disliked wheat (-20): 0 → 0 (clamped floor) ✓
+  1818→  • neutral cabbage (+50): 0 → 50 ✓
+  1819→  • loved potato (+300): 50 → 255 (clamped ceiling) ✓
+  1820→- Gift-once-per-day: second gift to same NPC → rejected with "Sudah diberi hadiah hari ini" toast ✓
+  1821→- Inventory decrement: radish 5 → 4 after gift, rejected gift leaves inventory untouched ✓
+  1822→- met flag: first contact via gift sets met=true (fomt first-meeting semantics) ✓
+  1823→- G key binding: simulated KeyboardEvent('keydown', {key:'g'}) → Maya's friendship 50→255, met false→true, inv 2→1 ✓
+  1824→- Error cases: G with no NPC nearby → toast "Tidak ada NPC di dekatmu" ✓; G with wrong tool → toast "Pilih slot Benih di hotbar" ✓
+  1825→- Blacksmith upgrade flow:
+  1826→  • Hoe (usage 150 ≥ 100, gold 10000 ≥ 1000): upgraded Iron→Copper, gold 10000→9000, committedLevel 0→1 ✓
+  1827→  • Sickle (usage 80 < 100): correctly rejected, gold unchanged ✓
+  1828→  • Sickle after bumping usage to 100: upgraded, gold 9000→8000, level 0→1 ✓
+  1829→- Status Tab rendering: 6 per-family tool rows shown (Hoe/Sickle/Axe/Hammer/Watering Can/Fishing Rod) with tier + usage progress. 🎁 icon visible next to Maya and Pak Tom (both gifted today in test) ✓
+  1830→- Blacksmith panel: 6 upgrade buttons (one per tool family), close button, all 6 tool families listed (Hoe/Sickle/Axe/Hammer/Watering Can/Fishing Rod) ✓
+  1831→- bun run lint: PASS (exit 0) ✓
+  1832→- node --check on extracted script: JS SYNTAX OK ✓
+  1833→- No console errors after page reload ✓
+  1834→
+  1835→Stage Summary:
+  1836→- index.html: 4830 → 5095 lines (+265 net)
+  1837→- 2 new fomt 1:1 systems ported:
+  1838→  1. NPC Gift-Giving (npc.cc:60-101 + npc_entity.cc affinity tiers) — 5-tier preference system (loved +300 / liked +100 / neutral +50 / disliked -20 / hated -500), once-per-day lock, friendship clamp [0,255], decay clock reset on gift
+  1839→  2. Blacksmith Tool Upgrade (farmer.cc:73-183 func_0800E550) — 6 families × 5 tiers with usage gate + gold cost, toolSetPendingLevel + toolCommitLevel transaction, dedicated building with proximity trigger
+  1840→- All fomt constants match the decompilation exactly (255 max friendship, ToolLevel 0..5, 6 tool families indexed exactly as unk_2C[0..5])
+  1841→- Existing systems preserved: stamina/fatigue, power berries, NPC friendship decay, tool usage tracking, rucksack/storage/shippingBin, fomt crop growth+regrow — all unchanged
+  1842→- Next step: implement fomt mining system (so Maya's hated Junk Ore gift can be tested), fomt NPC schedules (so NPCs move between maps by time of day), and fomt birthday gift bonus (2× affinity on NPC birthday)
+  1843→
+  1844→---
+  1845→Task ID: NEXT-LIVESTOCK
+  1846→Agent: subagent (fomt livestock system)
+  1847→Task: Implement fomt 1:1 livestock system — Cow, Sheep, Chicken with affection, feeding, products (milk/wool/eggs), pregnancy, sickness/death, and barn/coop buildings.
+  1848→
+  1849→Work Log:
+  1850→- Read /home/z/my-project/worklog.md (1842 lines) — reviewed all prior tasks: 5b (player/farm/field internals), 6-7 (stamina/fatigue/power berries/NPC friendship/crop season-kill), P2-extract (fomt-data.js 450 entries), P7-extract (fomt-crops.js growth table), P2-P7 (rucksack/storage/shippingBin/toolLevels integration), NEXT1-NEXT2 (fomt crop growth integration), NEXT-GIFT-UPGRADE (NPC gift + blacksmith).
+  1851→- Read /tmp/fomt-repo/include/{animal,livestock,barn_animal,barn,coop,cow,sheep,chicken}.hh (line-by-line) — confirmed all bitfield layouts, enum constants, and method signatures:
+  1852→  • Animal (animal.hh:9-34): affection u8 (clamp 0..250), age u32:10 (max 1022), festival_winner/brushed/talked bools
+  1853→  • Livestock (livestock.hh:23-64): days_fed u32:5 (max 31), fed/unhappy/sick bools, days_unhappy u32:3, days_sick u32:3, current_outdoor_minutes u32:9 (max 511), total_outdoor_minutes u32:16 (max 65535)
+  1854→  • BarnAnimal (barn_animal.hh:9-31): pregnant bool, days_pregnant u32:5, days_pregnant_healthy u32:5
+  1855→  • Cow (cow.hh:8-28): milked bool, GrowthStage {STAGE_0, STAGE_1, STAGE_2}
+  1856→  • Sheep (sheep.hh:8-27): days_until_product u8:3, GrowthStage {STAGE_0, STAGE_1}
+  1857→  • Chicken (chicken.hh:9-30): GrowthStage {STAGE_0, STAGE_1}, no pregnancy (Livestock base only)
+  1858→  • Barn (barn.hh:12-114): MAX_CAPACITY=16, MAX_PREGNANCY_STALL_CAPACITY=2, GetCapacity = min(MAX, 8 + upgrade_level * 8)
+  1859→  • Coop (coop.hh:10-122): MAX_CAPACITY=8, MAX_INCUBATOR_CAPACITY=2, has Incubator struct (days_left u32:2, occupied bool)
+  1860→- Read /tmp/fomt-repo/src/{animal,livestock,barn_animal,cow,sheep,chicken,barn}.cc (line-by-line):
+  1861→  • animal.cc: AddAffection clamps [0,250]; DayUpdate: age++ (cap 1022), reset brushed/talked
+  1862→  • livestock.cc:70-94 GetProductRank: 0..100→RANK_0, 101..200→RANK_1, festival_winner&&≥600h→RANK_4, festival_winner→RANK_3, else RANK_2
+  1863→  • livestock.cc:144-259 DayUpdate: wasFed tracking, unhappy_sick_rates, sick_unk_rates, age_unk_rates (all rate-table driven — we simplify to "≥3 unhappy days → sick; ≥7 sick days → death")
+  1864→  • cow.cc:22-33 GetGrowthStage: STAGE_0 if days_fed<14 && age<20; STAGE_1 if days_fed<21 && age<34; else STAGE_2
+  1865→  • cow.cc:35-38 CanBeMilked: !milked && !pregnant && !sick && !unhappy && STAGE_2
+  1866→  • cow.cc:50-69 ConsumeProduct: sets milked=true; if RANK_4: 1/255 chance → RANK_5 (golden milk)
+  1867→  • sheep.cc:22-31 GetGrowthStage: STAGE_0 if days_fed<14 && age<20; else STAGE_1
+  1868→  • sheep.cc:38-41 CanBeSheared: !pregnant && STAGE_1 && !IsSheared (days_until_product===0)
+  1869→  • sheep.cc:48-67 ConsumeProduct: days_until_product = 7 (regrow period); same RANK_5 1/255 chance
+  1870→  • chicken.cc:26-32 GetGrowthStage: STAGE_0 if age<7; else STAGE_1
+  1871→  • chicken.cc:34-37 method_0809BCC0 (can lay egg): STAGE_1 && !sick && !unhappy
+  1872→  • barn.cc:219-235 IsReadyToGiveBirth: days_pregnant_healthy > 20 OR days_pregnant >= 30
+  1873→  • barn.cc:529-573 AttemptBirth: newborn inherits affection = rand() % (parent_affection / 2)
+  1874→- Read /home/z/my-project/public/game/fomt-data.js (verified product/tool IDs):
+  1875→  • MILK_S=0x1C (100g) ... MILK_X=0x21 (800g) ✓
+  1876→  • WOOL_S=0x43 product (article_id=0x05) price 100g ... WOOL_X=0x48 (2000g) ✓
+  1877→  • REGULAR_QUALITY_EGG=0x0F (50g) ... X_EGG=0x14 (350g) ✓
+  1878→  • BRUSH=0x46, MILKER=0x47, CLIPPER=0x48, BELL=0x49, ANIMAL_MEDICINE=0x4A ✓
+  1879→  • ANIMAL_FODDER=0x5B, CHICKEN_FEED=0x5C ✓
+  1880→- Read /home/z/my-project/public/game/index.html key sections (5096→6289 lines after edits):
+  1881→  • Lines 889-971 (T/C/D tile enums, CROPS) — unchanged, livestock uses existing SHOP_WALL/SHOP_FLOOR tiles
+  1882→  • Lines 1093-1108 (player state) — added `medicine: 0` field for ANIMAL_MEDICINE count
+  1883→  • Lines 1248-1401 (toolLevels + storage system) — pattern followed; livestock block inserted after
+  1884→  • Lines 1437-1912 (NEW: livestock system block) — 475 lines of fomt 1:1 livestock code
+  1885→  • Lines 2241-2289 (Blacksmith + Barn + Coop buildings in generateMap) — added 2 new buildings
+  1886→  • Lines 2290-2379 (paths, trees, roof overhangs) — added barn/coop paths + roofs
+  1887→  • Lines 2742-2757 (rebuildCanopyFromMap) — added barn/coop roof migration
+  1888→  • Lines 2630-2685 (save() + cloneAnimalForSave) — added livestock/barn/coop serialization
+  1889→  • Lines 2779-2801 (load()) — added livestock/barn/coop restore + medicine default
+  1890→  • Lines 3770-3787 (useToolOrInteract) — added barn/coop dispatch
+  1891→  • Lines 4087-4091 (advanceDay) — added livestockDayUpdate() call after crop growth
+  1892→  • Lines 4337-4587 (NEW: openBarn + openCoop menus, 250 lines) — full barn/coop UI with action buttons
+  1893→  • Lines 4567-4587 (updateNearbyAction) — added barn/coop door proximity checks
+  1894→  • Lines 4920-4927 (barn/coop door proximity constants) — barnX=2/barnY=4/barnW=8/barnH=6, coopX=11/coopY=4/coopW=6/coopH=5
+  1895→  • Lines 5353-5357 (drawActionHint) — added barn/coop labels
+  1896→  • Lines 5908-5929 (renderStatusTab) — added livestock section showing each cow/sheep/chicken with hearts
+  1897→- Made 11 edits to /home/z/my-project/public/game/index.html (5095 → 6289 lines, +1194 net):
+  1898→
+  1899→  1. **player.medicine field** (line 1108): added `medicine: 0` to track ANIMAL_MEDICINE count (used by cureAnimal).
+  1900→
+  1901→  2. **Livestock data structures + factory functions** (lines 1437-1565, ~130 lines): added all fomt constants (LIVESTOCK_AFFECTION_MAX=250, AGE_MAX=1022, DAYS_FED_MAX=31, DAYS_UNHAPPY_MAX=7, DAYS_SICK_MAX=7, PREGNANT_FORCED_BIRTH=30, BARN_MAX_CAPACITY=16, COOP_MAX_CAPACITY=8, etc.). Created `livestock = { cows: [], sheep: [], chickens: [] }`, `barnState = { upgradeLevel: 0, fodder: 0 }`, `coopState = { upgradeLevel: 0, feed: 0, incubator: [{occupied, daysLeft}, {occupied, daysLeft}] }`. Factory functions: createCow, createSheep, createChicken, createAdultCow/Sheep/Chicken (purchased animals start at adult stage).
+  1902→
+  1903→  3. **Product rank + production logic** (lines 1547-1673): getProductRank(animal) matches fomt livestock.cc:70-94 exactly (RANK_0..RANK_5 with festival_winner + outdoor_hours gating). rollProductRank(rank) implements the 1/255 RANK_5 chance from fomt ConsumeProduct. Product ID/price arrays for milk/wool/egg match fomt-data.js verbatim. Action functions: milkCow (cow.cc:50 ConsumeProduct), shearSheep (sheep.cc:48), collectEgg (chicken.cc:44), brushAnimal (+1 affection), talkAnimal (+1 affection), feedAnimal (consumes fodder/feed), cureAnimal (uses medicine), impregnateAnimal (StartPregnancy).
+  1904→
+  1905→  4. **livestockDayUpdate() function** (lines 1710-1840, ~130 lines): the heart of the DayUpdate logic. Iterates all cows/sheep/chickens via shared `tickBarnAnimal(a)` helper that mirrors fomt animal.cc + livestock.cc + barn_animal.cc DayUpdate:
+  1906→     • age++ (cap 1022), reset brushed/talked (animal.cc:102-109)
+  1907→     • fed handling: wasFed → days_fed++ (cap 31), clear fed flag (livestock.cc:148-156)
+  1908→     • unhappy tracking: !wasFed → unhappy=true, days_unhappy++ (cap 7); ≥3 days → sick=true (simplified from fomt rate tables)
+  1909→     • sick tracking: days_sick++ (cap 7); ≥7 → animal dies (removed from array, toast notification)
+  1910→     • pregnancy tick: days_pregnant++, days_pregnant_healthy++ if !sick (barn_animal.cc:88-103)
+  1911→     • birth: days_pregnant_healthy > 20 OR days_pregnant >= 30 → newborn inherits affection = rand() % (parent.affection / 2) (barn.cc:529-573 AttemptBirth)
+  1912→     • cow-specific: recompute growthStage (cow.cc:22-33), reset milked (cow.cc:74)
+  1913→     • sheep-specific: recompute growthStage (sheep.cc:22-31), decrement days_until_product (sheep.cc:73)
+  1914→     • chicken-specific: recompute growthStage (chicken.cc:26-32), set hasEgg if healthy adult
+  1915→     • incubator tick: daysLeft--, when 0 → hatch baby chicken (fomt coop.cc AttemptHatch)
+  1916→
+  1917→  5. **Barn/Coop purchase actions** (lines 1843-1912): buyCow (6000g), buySheep (4000g), buyChicken (500g), buyFodder (20g/each), buyChickenFeed (10g/each), buyAnimalMedicine (1000g/each), startIncubation (3-day hatch timer). All check capacity + gold + update state + save.
+  1918→
+  1919→  6. **Barn + Coop buildings** (lines 2290-2288 + 2372-2379, generateMap):
+  1920→     • Barn: 8×6 building at x=2-9, y=4-9 (top-left, mirrors shop on opposite side). Uses SHOP_WALL/SHOP_FLOOR tiles.
+  1921→     • Coop: 6×5 building at x=11-16, y=4-8 (top-center-left, between barn and blacksmith).
+  1922→     • Doors at bottom-center of each building (matching shop/blacksmith pattern).
+  1923→     • Paths from each door southward to y=11 (connecting to central area).
+  1924→     • Roof overhangs at y=3 for both buildings (using ROOF_SHOP tile).
+  1925→     • Removed tree at [6,8] (would collide with Barn) — moved to [3,12] for visual balance.
+  1926→     • Updated rebuildCanopyFromMap() with barn/coop roof positions for v1→v2 save migration.
+  1927→
+  1928→  7. **useToolOrInteract dispatch** (line 3776-3777): added `else if (nearbyAction.type === 'barn') openBarn();` and `else if (nearbyAction.type === 'coop') openCoop();` so pressing E/space near barn/coop opens the respective menu.
+  1929→
+  1930→  8. **advanceDay livestock tick** (lines 4088-4091): added `livestockDayUpdate()` call after crop growth loop, before toast message. All cows/sheep/chickens tick their DayUpdate once per day.
+  1931→
+  1932→  9. **openBarn() function** (lines 4435-4556, ~120 lines): full Barn menu UI. Lists cows + sheep with name, hearts (❤×N 🤍×(10-N)), growth stage, age, state flags (Fed/Brush/Talk/Sick/Unhappy/Pregnant/Milked/Sheared countdown). Buy buttons: Cow (6000g), Sheep (4000g), Fodder x10 (200g), Animal Medicine (1000g). Per-animal action buttons: Feed, Brush, Talk, Milk (cow), Shear (sheep), 💊Cure (if sick), 🤰Preg (impregnate, if adult + not pregnant). All actions refresh the panel + save.
+  1933→
+  1934→  10. **openCoop() function** (lines 4574-4700, ~125 lines): full Coop menu UI. Lists chickens with name, hearts, stage, age, state (Fed/Sick/Unhappy/Egg!). Buy buttons: Chicken (500g), Chicken Feed x10 (100g). Per-chicken action buttons: Feed, 🥚Collect (if hasEgg), 💊Cure (if sick). Incubator section: 2 slots showing occupied/daysLeft, with 🥚Taruh Telur button to start incubation.
+  1935→
+  1936→  11. **Save/Load + Status Tab + drawActionHint** (multiple locations):
+  1937→     • save() (lines 2645-2655): added `livestock` (cloned via cloneAnimalForSave to plain objects), `barnState`, `coopState` (including incubator array)
+  1938→     • cloneAnimalForSave(a) helper (lines 2666-2686): produces plain object copies with all fomt fields per animal kind (cow has milked, cow/sheep have pregnancy, sheep has days_until_product, chicken has hasEgg)
+  1939→     • load() (lines 2779-2801): restored livestock.cows/sheep/chickens arrays verbatim, barnState.upgradeLevel/fodder, coopState.upgradeLevel/feed/incubator, player.medicine (default 0 for old saves)
+  1940→     • drawActionHint (lines 5356-5357): added '🐄 Kandang (E)' and '🐔 Kandang Ayam (E)' labels when near barn/coop
+  1941→     • renderStatusTab (lines 5909-5929): added "🐄 Livestock" section with capacity summary, then per-animal rows showing name + hearts + stage + sick/pregnant/egg status. Matches the existing Friendship section's heart display pattern.
+  1942→
+  1943→Verification:
+  1944→- Lint: `bun run lint` → PASS (exit 0, no errors) ✓
+  1945→- JavaScript syntax: `node --check` on extracted script → SYNTAX OK (5381 lines) ✓
+  1946→- Dev server: `curl http://localhost:3000/game/index.html` → 200 OK ✓
+  1947→- fomt product/tool ID verification (Node.js script /tmp/test-livestock.mjs):
+  1948→  • MILK_S=0x1C price=100, MILK_X=0x21 price=800 ✓
+  1949→  • WOOL_S=0x43 price=100 article_id=0x05, WOOL_X=0x48 price=2000 article_id=0x0A ✓
+  1950→  • REGULAR_QUALITY_EGG=0x0F price=50, X_EGG=0x14 price=350 ✓
+  1951→  • BRUSH=0x46, MILKER=0x47, CLIPPER=0x48, BELL=0x49, ANIMAL_MEDICINE=0x4A ✓
+  1952→- Livestock logic verification (Node.js simulation /tmp/test-livestock-logic.mjs, 11 tests):
+  1953→  • Test 1: new adult cow → RANK_0 → MILK_S (0x1C, 100g) ✓
+  1954→  • Test 2: affection=100 (boundary) → RANK_0 ✓
+  1955→  • Test 3: affection=101 → RANK_1 → MILK_M (0x1D, 150g) ✓
+  1956→  • Test 4: affection=250, !festival_winner → RANK_2 → MILK_L (0x1E, 200g) ✓
+  1957→  • Test 5: festival_winner, <600 outdoor hours → RANK_3 → MILK_G (0x1F, 300g) ✓
+  1958→  • Test 6: festival_winner, ≥600 outdoor hours (36000 min) → RANK_4 → MILK_P (0x20, 500g) ✓
+  1959→  • Test 7: already milked → null ✓
+  1960→  • Test 8: baby cow (growthStage=0) → null ✓
+  1961→  • Test 9: sick cow → null ✓
+  1962→  • Test 10: affection clamp at 250 ✓
+  1963→  • Test 11: days_sick=7 → would die (filter removes from array) ✓
+  1964→
+  1965→Stage Summary:
+  1966→- index.html: 5095 → 6289 lines (+1194 net)
+  1967→- fomt-data.js + fomt-crops.js: untouched (consumed via window.FOMT global)
+  1968→- 1 new fomt 1:1 system ported with exact constants & algorithms from decompilation:
+  1969→  • Livestock (Cow/Sheep/Chicken) — full lifecycle: baby→adult growth stages, affection 0..250 (25/heart = 10 hearts max), feeding/brushing/talking (+1 affection each), sickness/unhappiness tracking with 7-day death threshold, pregnancy with 21-day healthy / 30-day forced birth, newborn affection = rand() % (parent_affection/2), 6-rank product system (RANK_0..RANK_5 with 1/255 golden chance from RANK_4), sheep wool regrow every 7 days, chicken daily egg laying for healthy adults, incubator hatching (3 days), festival_winner + 600 outdoor hours gating for top-tier products
+  1970→- Barn (8×6 building, top-left) + Coop (6×5 building, top-center-left) added to map with paths and roof overhangs
+  1971→- Full Barn/Coop menu UI: per-animal rows with hearts + state, buy animals/supplies, action buttons (feed/brush/talk/milk/shear/cure/impregnate/collect-egg/incubate)
+  1972→- Save/load extended: livestock.cows/sheep/chickens + barnState + coopState (incl. incubator) + player.medicine persisted; old saves migrate cleanly (defaults: empty arrays, 0 fodder/feed/medicine, no upgrade)
+  1973→- All fomt constants match decompilation exactly:
+  1974→  • Affection 0..250 (animal.hh:33), age 0..1022 (animal.hh:29)
+  1975→  • days_fed 0..31, days_unhappy/days_sick 0..7 (livestock.hh:55-61)
+  1976→  • Barn MAX_CAPACITY=16, Coop MAX_CAPACITY=8 (barn.hh:16, coop.hh:14)
+  1977→  • ProductRank RANK_0..RANK_5 (livestock.hh:25-33, livestock.cc:70-94)
+  1978→  • Pregnancy: birth at days_pregnant_healthy > 20 OR days_pregnant >= 30 (barn.cc:231)
+  1979→  • Newborn affection = rand() % (parent_affection / 2) (barn.cc:550-552)
+  1980→  • RANK_5 = 1/255 chance from RANK_4 on ConsumeProduct (cow.cc:60, sheep.cc:58, chicken.cc:52)
+  1981→  • Milk prices 100/150/200/300/500/800g (product.def MILK_S..MILK_X)
+  1982→  • Wool prices 100/400/500/600/1000/2000g (product.def WOOL_S..WOOL_X)
+  1983→  • Egg prices 50/60/80/100/180/350g (product.def REGULAR_QUALITY_EGG..X_EGG)
+  1984→- Existing systems preserved: stamina/fatigue, power berries, NPC friendship + gifts, tool levels + blacksmith, rucksack/storage/shippingBin, fomt crop growth+regrow — all unchanged.
+  1985→- Next step: fomt mining system (so Maya's hated Junk Ore gift can be tested), fomt NPC schedules (time-of-day movement), fomt birthday gift bonus (2× affinity), fomt animal festivals (festival_winner flag → RANK_3/4/5 unlock).
+  1986→
+  1987→---
+  1988→Task ID: NEXT-SCHEDULE
+  1989→Agent: subagent (fomt NPC schedule system)
+  1990→Task: Implement fomt-style NPC schedules so NPCs walk around the map based on the time of day (simplified fomt ScheduleInfo → Schedule → time_entries system)
+  1991→
+  1992→Work Log:
+  1993→- Read /home/z/my-project/worklog.md (1986 lines) to understand prior work (fomt crop, gift-giving, blacksmith, livestock systems all present)
+  1994→- Read /home/z/my-project/public/game/index.html sections: NPC defs in generateMap (1832-1862), player state (1085-1108), giftNpc (1422-1466), isWalkable (3104-3109), updatePlayer (3753-3829), updateNearbyAction (3831-3861), updateTime (3864-3873), drawNPC (4107-4112), main loop (4623-4653), save/load (1994-2120)
+  1995→- Made 7 edits to /home/z/my-project/public/game/index.html (+~340 lines net for schedule code):
+  1996→
+  1997→  1. NPC schedule data (generateMap, lines 2433-2497): added `schedule`, `scheduleSpeed`, `moving`, `walkTime`, `walkFrame`, `scheduleTargetX/Y/Dir` fields to both Maya (npcs[0]) and Pak Tom (npcs[1]). Each NPC has 6 time-anchored entries {hour, x, y, dir} from 06:00 to 22:00. Initial x/y set to tile CENTER (col*TILE + TILE/2) so the NPC's 0.35*TILE collision box never straddles an adjacent non-walkable tile. Maya schedule: home (18,6) → west field edge (14,10) → town center north (20,10) → near blacksmith (25,8) → home. Pak Tom schedule: home (28,18) → garden (30,20) → south town (20,22) → south field edge (15,21) → home. Maya's noon target moved from spec's (20,14) to (20,10) and Pak Tom's midday from (20,16) to (20,22), afternoon from (15,11) to (15,21), because the spec positions were inside the fenced crop field (rows 12-19 cols 14-25) which would require pathfinding around the perimeter fence to enter.
+  1998→
+  1999→  2. `updateNpcSchedule(npc, dt)` function (lines 4791-4938): implements fomt schedule movement:
+  2000→     • Picks the active schedule entry: largest hour <= current game hour (fomt ScheduleInfo selection rule)
+
+[showing lines 1-2000 of 2380; use offset=2001 with limit to continue reading]

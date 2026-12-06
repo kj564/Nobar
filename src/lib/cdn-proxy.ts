@@ -66,6 +66,32 @@ export async function resolveStream(
     return lk21;
   }
 
+  // ── lk21 didn't have it → try videonode.de (p2p/playcdn HLS) ──
+  // videonode.de resolver: searches lk21.de for the movie → finds videonode.de
+  // iframe URL → resolves p2p flow (POST api.php → GET verify → HLS URL).
+  // The HLS is CORS-open (ACAO: *) → browser plays via hls.js directly.
+  // AD-FREE: no iframe, no ads — plays directly in native <video> player.
+  if (kind === "movie" && title) {
+    try {
+      const params = new URLSearchParams({ title, ...(year ? { year } : {}) });
+      const vnUrl = proxyUrl(`/videonode/resolve?${params}`);
+      const vnRes = await fetch(vnUrl, { signal: AbortSignal.timeout(30000) });
+      if (vnRes.ok) {
+        const vnData = await vnRes.json();
+        if (vnData.sources?.length > 0) {
+          console.log("[NOBAR] videonode.de resolved:", vnData.sources[0].provider);
+          const vidlinkSubs = (data.subtitles || []).filter((s: any) => s?.url);
+          return {
+            ...vnData,
+            subtitles: vidlinkSubs.length > 0 ? vidlinkSubs : vnData.subtitles || [],
+          };
+        }
+      }
+    } catch (e) {
+      console.warn("[NOBAR] videonode.de resolve failed:", e);
+    }
+  }
+
   // ── lk21 didn't have it → try mzfi (ad-free, client-side) ──
   // mzfi API: token from /home x-user header, mb_token cookie for /subject/play.
   // Returns bcdnxw stream URLs → SW intercepts + injects Referer: mzfi.me → 206.

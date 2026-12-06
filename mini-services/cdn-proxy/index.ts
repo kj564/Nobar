@@ -756,6 +756,83 @@ async function handleRequestInner(req: Request): Promise<Response> {
     }
   }
 
+  // ─── videonode.de resolver endpoints ─────────────────────────────
+  // RE'd flow (see RE-BREAKTHROUGH.md):
+  //   /videonode/health         → health check
+  //   /videonode/resolve?title=&year= → search lk21.de → find videonode ID → p2p HLS
+  //   /videonode/play?id=<videonode_id>&host=p2p → direct resolve by ID
+  //
+  // p2p flow (EASIEST, no auth, no PoW):
+  //   1. POST videonode.de/api.php  body: host=p2p&id=<id>
+  //      → {embedUrl: "https://playcdn.de/<slug>?cb=3"}
+  //   2. GET playcdn.de/verify/<slug>
+  //      → {fileUrl: "https://stream.playcdn.de/playlist/<hash>/1/0.m3u8?x=1"}
+  //   3. HLS URL is CORS-open (ACAO: *) → browser plays via hls.js directly
+  if (path === "/videonode/health") {
+    return Response.json(
+      { ok: true, version: "1.0.0", service: "videonode-resolver" },
+      { headers: corsHeaders }
+    );
+  }
+
+  // Direct resolve by videonode.de ID (when caller already knows the ID)
+  if (path === "/videonode/play") {
+    const id = url.searchParams.get("id") || "";
+    const host = url.searchParams.get("host") || "p2p";
+    if (!id) {
+      return Response.json({ error: "id parameter required" }, { status: 400, headers: corsHeaders });
+    }
+    try {
+      const result = await videonodeResolveById(id, host as "p2p" | "cast" | "hydrax");
+      return Response.json(result, { headers: corsHeaders });
+    } catch (e: any) {
+      return Response.json({ sources: [], error: e.message }, { status: 502, headers: corsHeaders });
+    }
+  }
+
+  // Search + resolve by title/year (tries to find videonode.de ID from lk21.de)
+  if (path === "/videonode/resolve") {
+    const title = url.searchParams.get("title") || "";
+    const year = url.searchParams.get("year") || "";
+    if (!title) {
+      return Response.json({ error: "title parameter required" }, { status: 400, headers: corsHeaders });
+    }
+    try {
+      // Cache: lk21.de scraping is expensive (CF challenge may rate-limit)
+      const cacheKey = `videonode:${title}:${year}`;
+      const cache = (caches as any).default;
+      const cacheReq = new Request(`https://nobar-cdn-proxy.internal/${cacheKey}`);
+      const cached = await cache.match(cacheReq);
+      if (cached) return cached.clone();
+
+      // Step 1: Search lk21.de for the movie → get videonode.de iframe URL
+      const videonodeUrl = await videonodeSearch(title, year);
+      if (!videonodeUrl) {
+        const resp = Response.json({ sources: [], subtitles: [] }, { headers: corsHeaders });
+        return resp;
+      }
+
+      // Step 2: Extract the videonode.de ID + host from the URL
+      // URL format: https://videonode.de/iframe3/<host>/<id>
+      const m = videonodeUrl.match(/videonode\.de\/iframe3\/(p2p|cast|hydrax)\/([A-Za-z0-9_-]+)/);
+      if (!m) {
+        return Response.json({ sources: [], error: "could not parse videonode URL" }, { headers: corsHeaders });
+      }
+      const [, vhost, vid] = m;
+
+      // Step 3: Resolve via p2p flow (easiest, no auth)
+      const result = await videonodeResolveById(vid, vhost as "p2p" | "cast" | "hydrax");
+
+      const response = Response.json(result, { headers: corsHeaders });
+      // Cache for 1 hour
+      const cacheRes = response.clone();
+      cache.put(cacheReq, cacheRes.clone()).catch(() => {});
+      return response;
+    } catch (e: any) {
+      return Response.json({ sources: [], error: e.message }, { status: 502, headers: corsHeaders });
+    }
+  }
+
   // ─── lk21 resolver endpoints ──────────────────────────────────────
   // RE'd flow: see RESEARCH.md for the full write-up.
   //   /lk21/health              → health check
@@ -1161,4 +1238,164 @@ try {
 // This file is the Bun dev server entry point only.
 // Bun auto-detects `export default { fetch }` and starts a server on port 3000,
 // which conflicts with Next.js dev server.
+
+// ─── videonode.de resolver functions ──────────────────────────────
+// Reverse-engineered from videonode.de iframe3 endpoints.
+// See RE-BREAKTHROUGH.md for full details.
+
+// Search lk21.de for a movie → extract videonode.de iframe URL
+async function videonodeSearch(title: string, year: string): Promise<string | null> {
+  const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+  
+  // Build search URL for lk21.de
+  // lk21.de redirects to tv13.lk21official.cc (both behind CF challenge)
+  // Try multiple slug patterns for the movie
+  const norm = (s: string) => s.toLowerCase()
+    .replace(/[''`]/g, "")
+    .replace(/[:;,.!?()]/g, " ")
+    .replace(/&/g, "and")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  
+  const baseSlug = norm(title);
+  const slugVariants = year
+    ? [`${baseSlug}-${year}`, baseSlug]
+    : [baseSlug];
+  
+  // Try direct movie URL patterns on lk21.de
+  // lk21.de uses /movie/<slug>/ path
+  for (const slug of slugVariants) {
+    for (const path of [`/movie/${slug}/`]) {
+      try {
+        const movieUrl = `https://lk21.de${path}`;
+        const res = await fetch(movieUrl, {
+          headers: {
+            "User-Agent": UA,
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+          },
+          redirect: "follow",
+        });
+        if (!res.ok) continue;
+        const html = await res.text();
+        
+        // Check for CF challenge
+        if (html.includes("Just a moment") || html.includes("cf-challenge")) continue;
+        
+        // Extract videonode.de iframe URL
+        const m = html.match(/https:\/\/videonode\.de\/iframe3\/(p2p|cast|hydrax)\/[A-Za-z0-9_-]+/);
+        if (m) return m[0];
+      } catch {
+        // try next
+      }
+    }
+  }
+  
+  // If direct URLs failed (CF challenge), try search page
+  try {
+    const searchUrl = `https://lk21.de/?s=${encodeURIComponent(title)}`;
+    const res = await fetch(searchUrl, {
+      headers: {
+        "User-Agent": UA,
+        "Accept": "text/html",
+      },
+      redirect: "follow",
+    });
+    if (res.ok) {
+      const html = await res.text();
+      if (!html.includes("Just a moment")) {
+        // Find movie links
+        const movieLinks = html.match(/href="https:\/\/lk21\.de\/movie\/([^"\/]+)\/?"/g);
+        if (movieLinks) {
+          for (const link of movieLinks.slice(0, 5)) {
+            const slug = link.match(/movie\/([^"\/]+)/)?.[1];
+            if (!slug) continue;
+            // Fetch movie page → extract videonode iframe
+            const movieRes = await fetch(`https://lk21.de/movie/${slug}/`, {
+              headers: { "User-Agent": UA, "Accept": "text/html" },
+              redirect: "follow",
+            });
+            if (!movieRes.ok) continue;
+            const movieHtml = await movieRes.text();
+            if (movieHtml.includes("Just a moment")) continue;
+            const m = movieHtml.match(/https:\/\/videonode\.de\/iframe3\/(p2p|cast|hydrax)\/[A-Za-z0-9_-]+/);
+            if (m) return m[0];
+          }
+        }
+      }
+    }
+  } catch {
+    // search failed
+  }
+  
+  return null;
+}
+
+// Resolve videonode.de ID → playable HLS URL (p2p flow)
+async function videonodeResolveById(
+  id: string,
+  host: "p2p" | "cast" | "hydrax"
+): Promise<{
+  sources: Array<{ quality: string; url: string; provider: string; type: string }>;
+  subtitles: Array<{ language: string; url: string }>;
+}> {
+  const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+  
+  // Step 1: POST videonode.de/api.php → get embedUrl
+  const apiRes = await fetch("https://videonode.de/api.php", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Referer": "https://videonode.de/",
+      "User-Agent": UA,
+    },
+    body: `host=${host}&id=${id}`,
+  });
+  if (!apiRes.ok) throw new Error(`videonode api.php HTTP ${apiRes.status}`);
+  const apiData = await apiRes.json() as { embedUrl?: string; error?: string };
+  if (!apiData.embedUrl) throw new Error(`videonode api.php error: ${apiData.error || "no embedUrl"}`);
+  
+  // Step 2: For p2p host → extract slug from embedUrl → GET playcdn.de/verify/<slug>
+  if (host === "p2p") {
+    // embedUrl = "https://playcdn.de/<slug>?cb=3"
+    const slug = apiData.embedUrl.split("/").pop()?.split("?")[0];
+    if (!slug) throw new Error("could not extract slug from playcdn embedUrl");
+    
+    const verifyRes = await fetch(`https://playcdn.de/verify/${slug}`, {
+      headers: { "User-Agent": UA, "Referer": "https://playcdn.de/" },
+    });
+    if (!verifyRes.ok) throw new Error(`playcdn verify HTTP ${verifyRes.status}`);
+    const verifyData = await verifyRes.json() as { status?: string; fileUrl?: string; title?: string; poster?: string };
+    
+    if (verifyData.status === "success" && verifyData.fileUrl) {
+      return {
+        sources: [{
+          quality: "Auto",
+          url: verifyData.fileUrl,
+          provider: "videonode.de (p2p/playcdn)",
+          type: "hls-direct", // CORS-open, browser plays via hls.js
+        }],
+        subtitles: [],
+      };
+    }
+    throw new Error(`playcdn verify failed: ${verifyData.status || "unknown"}`);
+  }
+  
+  // For cast host → would need PoW + ECDSA + AES-GCM (see solve-cast-full.ts)
+  // For now, return empty — cast resolver is implemented in solve-cast-full.ts
+  // but not yet integrated into the Worker (requires WebCrypto which Workers support)
+  if (host === "cast") {
+    // TODO: implement cast flow (PoW + ECDSA + AES-GCM decryption)
+    // The full implementation is in /home/z/videonode-re/solve-cast-full.ts
+    throw new Error("cast host not yet implemented in Worker (use p2p)");
+  }
+  
+  // For hydrax host → would need SoTrym decryption (heavily obfuscated)
+  if (host === "hydrax") {
+    throw new Error("hydrax host not yet implemented (GCS billing broken)");
+  }
+  
+  return { sources: [], subtitles: [] };
+}
 

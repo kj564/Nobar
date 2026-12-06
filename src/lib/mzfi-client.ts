@@ -183,13 +183,32 @@ async function playMzfi(
   // The official client's MAIN play call sends NO streamSignType /
   // supportCodecs (those only appear in a secondary helper for Hola/Lookr
   // VPN browsers). Match the main call exactly.
-  const seParam = kind === "tv" ? "1" : "0";
-  const epParam = kind === "tv" ? "1" : "0";
+  // se/ep: the site's initial state is curSe:0,curEp:0, but the values at
+  // play time are unverified — override in the browser with ?se=1&ep=1 to
+  // test whether movies actually play with 1/1.
+  let seParam = kind === "tv" ? "1" : "0";
+  let epParam = kind === "tv" ? "1" : "0";
+  try {
+    const qSe = new URLSearchParams(window.location.search).get("se");
+    const qEp = new URLSearchParams(window.location.search).get("ep");
+    if (qSe !== null) seParam = qSe;
+    if (qEp !== null) epParam = qEp;
+  } catch {}
   const playUrl = `${MZFI_BASE}/wefeed-h5api-bff/subject/play?subjectId=${subjectId}&se=${seParam}&ep=${epParam}&detailPath=${detailPath}`;
+  // ?sign=1 override for testing: the site's secondary play helper sends
+  // streamSignType=1 + supportCodecs[h264]=1 (main flow sends neither).
+  // If the gate requires the signed variant, this flips it.
+  let signSuffix = "";
+  try {
+    if (new URLSearchParams(window.location.search).get("sign") === "1") {
+      signSuffix = "&streamSignType=1&supportCodecs%5Bh264%5D=1";
+    }
+  } catch {}
+  const playUrlFull = playUrl + signSuffix;
 
   // 1) Browser-direct call via the mzfi.me proxy.
   try {
-    const res = await fetch(playUrl, {
+    const res = await fetch(playUrlFull, {
       credentials: "omit", // mzfi.me proxy returns ACAO:* — credentialed calls are blocked
       // The mzfi site requests play from its own play page, so its Referer
       // is mzfi.me. The play endpoint may gate on Referer (anti-hotlinking):
@@ -204,7 +223,7 @@ async function playMzfi(
     const data = await res.json();
     const hasResource = data?.data?.hasResource;
     const streams = data?.data?.streams || [];
-    mdbg(`play: HTTP ${res.status}, id=${subjectId}, path=${detailPath}, hasResource=${hasResource}, streams=${streams.length}, hls=${(data?.data?.hls || []).length}, dash=${(data?.data?.dash || []).length}`);
+    mdbg(`play: HTTP ${res.status}, id=${subjectId}, path=${detailPath}, se=${seParam},ep=${epParam},sign=${signSuffix ? "1" : "0"}, hasResource=${hasResource}, streams=${streams.length}, hls=${(data?.data?.hls || []).length}, dash=${(data?.data?.dash || []).length}`);
     const sources: Array<{ quality: string; url: string; provider: string; type: string }> = [];
     for (const s of streams) {
       if (s.url) {

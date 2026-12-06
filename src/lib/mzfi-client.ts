@@ -22,7 +22,20 @@
 // browser IP is accepted by bcdnxw (which it should be — bcdnxw blocks CF,
 // not regular users).
 
-const MZFI_BASE = "https://h5-api.aoneroom.com"; // NOT mzfi.me (429s CF Worker)
+// Base: the mzfi.me reverse proxy, NOT h5-api.aoneroom.com directly.
+// The mzfi site's MAIN play flow calls location.origin + /wefeed-h5api-bff/*
+// (i.e. https://mzfi.me/wefeed-h5api-bff/subject/play) — same-origin to the
+// site, so the request goes through mzfi.me's proxy to h5-api. Direct
+// h5-api calls from Nobar return hasResource:false on play even with the
+// right token/headers/cookie/referrer (verified in 4 browser rounds), so the
+// proxy is the remaining difference: it may attach what the server wants,
+// or the server may only trust requests that arrived via mzfi.me.
+// CORS verified 2026-12-06: mzfi.me returns ACAO:* + ACAC:true + ACAH with
+// all our headers + expose-headers:* for Origin nobar-6lc.pages.dev — so
+// the browser CAN call it, but ONLY credential-less (ACAO:* is not honored
+// with credentials). All calls below therefore use credentials:"omit" and
+// authenticate with the Bearer token alone (VM-proven sufficient).
+const MZFI_BASE = "https://mzfi.me";
 
 // Debug trace (read by NativePlayer when ?debug=1).
 const mzfiDebugLog: string[] = [];
@@ -70,32 +83,20 @@ function mzfiHeaders(token?: string): Record<string, string> {
   return h;
 }
 
-// Get token from h5-api.aoneroom.com /home endpoint.
+// Get token from the mzfi.me proxy's /home endpoint.
 // The token lives ONLY in the `x-user` response header (not in the body,
 // not in /user/profile). The header is exposed via
 // `Access-Control-Expose-Headers: *` — BUT browsers honor the `*` wildcard
 // ONLY for credential-less requests. With credentials:"include" the wildcard
 // exposes NOTHING, so res.headers.get("x-user") returns null (this is why
 // the token read failed in the browser while curl saw the header fine).
-// Two fetches, for two different jobs:
-//  1. credentials:"include" — stores the /home Set-Cookie (`token` cookie)
-//     on h5-api.aoneroom.com, so the later search/play requests send it
-//     (the mzfi site's own play request sends this cookie; ours didn't,
-//     because the credentials:"omit" fetch below never stores it).
-//  2. credentials:"omit" — the `*` expose wildcard applies, so the
-//     x-user header is readable and we get the Bearer token.
-// Search/play authenticate with the Bearer token (VM-proven) and still send
-// credentials:"include" so the stored cookie goes along too.
+// The mzfi.me proxy returns ACAO:* (not the specific origin), so credentialed
+// requests to it are blocked by the browser anyway — a single
+// credentials:"omit" fetch both reads the token (wildcard honored) and is
+// the only mode the proxy allows cross-origin. Auth is the Bearer token
+// alone (VM-proven sufficient for search; the cookie is not needed).
 async function getMzfiToken(): Promise<string | null> {
   try {
-    // 1) Store the /home cookie (ignore its headers — wildcard not honored).
-    try {
-      await fetch(`${MZFI_BASE}/wefeed-h5api-bff/home?page=1`, {
-        credentials: "include",
-        headers: mzfiHeaders(),
-      });
-    } catch {}
-    // 2) Read the token from the x-user header (credential-less → exposed).
     const res = await fetch(`${MZFI_BASE}/wefeed-h5api-bff/home?page=1`, {
       credentials: "omit",
       headers: mzfiHeaders(),
@@ -119,7 +120,7 @@ async function searchMzfi(
   try {
     const res = await fetch(`${MZFI_BASE}/wefeed-h5api-bff/subject/search`, {
       method: "POST",
-      credentials: "include",
+      credentials: "omit", // mzfi.me proxy returns ACAO:* — credentialed calls are blocked
       headers: {
         ...mzfiHeaders(token),
         "Content-Type": "application/json",
@@ -159,15 +160,14 @@ async function searchMzfi(
   }
 }
 
-// Get play URLs — browser-direct FIRST, Worker fallback.
+// Get play URLs — browser-direct FIRST (via the mzfi.me proxy), Worker fallback.
 // (2026-12-06) h5-api.aoneroom.com now 429s Cloudflare Worker IPs too
 // (verified: /mzfi-play with a valid token → "play failed: HTTP 429"),
-// so the Worker can no longer fetch streams. But h5-api is CORS-open with
-// ACAO reflecting the caller's origin + credentials allowed (verified by
-// preflight from nobar-6lc.pages.dev), so the BROWSER can call
-// /subject/play directly: the token cookie from /home (fetched with
-// credentials:"include") is sent automatically, plus the Bearer token.
-// If the direct call yields no streams (e.g. mb_token/Referer enforced),
+// so the Worker can no longer fetch streams. Direct h5-api calls from the
+// browser return hasResource:false on play (4 browser rounds, correct
+// token/headers/cookie/referrer) — the remaining difference is the mzfi.me
+// proxy the site's own play flow uses, so the browser now calls the proxy
+// (credentials:"omit", Bearer auth). If the direct call yields no streams,
 // fall back to the Worker /mzfi-play.
 async function playMzfi(
   token: string,
@@ -187,10 +187,10 @@ async function playMzfi(
   const epParam = kind === "tv" ? "1" : "0";
   const playUrl = `${MZFI_BASE}/wefeed-h5api-bff/subject/play?subjectId=${subjectId}&se=${seParam}&ep=${epParam}&detailPath=${detailPath}`;
 
-  // 1) Browser-direct call to h5-api.
+  // 1) Browser-direct call via the mzfi.me proxy.
   try {
     const res = await fetch(playUrl, {
-      credentials: "include",
+      credentials: "omit", // mzfi.me proxy returns ACAO:* — credentialed calls are blocked
       // The mzfi site requests play from its own play page, so its Referer
       // is mzfi.me. The play endpoint may gate on Referer (anti-hotlinking):
       // our Referer is nobar-6lc.pages.dev. Send the mzfi play-page URL as
@@ -315,6 +315,7 @@ export async function resolveMzfiClient(
     clearMzfiDebug();
     mdbg(`resolve: "${title}" (${kind})`);
     mdbg(`x-source: ${mzfiXSource()}`);
+    mdbg(`base: ${MZFI_BASE}`);
     console.log("[MZFI] Resolving:", title, year || "", kind);
     const token = await getMzfiToken();
     if (!token) {

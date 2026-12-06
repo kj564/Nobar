@@ -20,6 +20,96 @@
 
 // Sodium replaced with tweetnacl (pure JS, Cloudflare Workers compatible)
 import { mintVidlinkToken } from "./token-minter";
+import { unzipSync } from "fflate";
+
+// ─── SubDL fallback (PRIMARY subtitle source — FREE) ─────────────────
+// Free tier: 2,000 searches/day + 50 downloads/day, one API key, no login
+// (vs OpenSubtitles free: 5 downloads/day + login required for download).
+// Search by TMDB id; download raw files via unpack=1 (or unzip the .zip
+// fallback). Secret: SUBDL_API_KEY (wrangler secret put, never in repo).
+const SUBDL_API = "https://api.subdl.com/api/v1";
+const SUBDL_DL = "https://dl.subdl.com";
+
+// Fetch a subtitle file URL → VTT text. Handles plain SRT/VTT and ZIP
+// archives (SubDL serves packs as .zip). The API key is attached
+// server-side for dl.subdl.com URLs (authenticated download = account
+// quota, not the anonymous 300/day/IP limit).
+async function fetchSubtitleVttText(rawUrl: string, apiKey?: string): Promise<string | null> {
+  try {
+    let u = rawUrl.startsWith("http") ? rawUrl : SUBDL_DL + rawUrl;
+    if (apiKey && u.includes("dl.subdl.com") && !u.includes("api_key=")) {
+      u += (u.includes("?") ? "&" : "?") + "api_key=" + encodeURIComponent(apiKey);
+    }
+    const res = await fetch(u, { signal: AbortSignal.timeout(15000) });
+    if (!res.ok) return null;
+    const buf = new Uint8Array(await res.arrayBuffer());
+    // ZIP magic bytes: PK\x03\x04
+    if (buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
+      const files = unzipSync(buf);
+      const names = Object.keys(files).sort();
+      const pick = names.find((n) => /\.srt$/i.test(n)) || names.find((n) => /\.vtt$/i.test(n)) || names[0];
+      if (!pick) return null;
+      return srtToVtt(new TextDecoder().decode(files[pick]));
+    }
+    return srtToVtt(new TextDecoder().decode(buf));
+  } catch {
+    return null;
+  }
+}
+
+// Search SubDL for id/en subtitles. Returns [{language: 'id'|'en', url}]
+// where url is the raw download URL (unpack file preferred, else pack url).
+async function subdlSearch(tmdbId: string, type: string, season: string, episode: string, env?: any): Promise<Array<{ language: string; url: string }>> {
+  const apiKey = osSecret("SUBDL_API_KEY", env);
+  if (!apiKey) return [];
+  try {
+    const q = new URLSearchParams({
+      api_key: apiKey,
+      tmdb_id: tmdbId,
+      type: type === "tv" ? "tv" : "movie",
+      languages: "ID,EN",
+      subs_per_page: "30",
+      unpack: "1",
+    });
+    if (type === "tv") {
+      q.set("season_number", season);
+      q.set("episode_number", episode);
+    }
+    const res = await fetch(`${SUBDL_API}/subtitles?${q}`, {
+      headers: { Accept: "application/json", "User-Agent": "Nobar" },
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!res.ok) return [];
+    const data: any = await res.json();
+    if (!data.status) return [];
+    const subs: any[] = data.subtitles || [];
+    const out: Array<{ language: string; url: string }> = [];
+    const seen = new Set<string>();
+    for (const s of subs) {
+      const candidates: Array<{ lang: string; url: string; season?: number; episode?: number }> = [];
+      for (const f of s.unpack_files || []) {
+        candidates.push({ lang: String(f.language || "").toLowerCase(), url: f.url, season: f.season, episode: f.episode });
+      }
+      if (candidates.length === 0 && s.url) {
+        candidates.push({ lang: String(s.language || "").toLowerCase(), url: s.url });
+      }
+      for (const c of candidates) {
+        const lang = c.lang === "id" || c.lang === "indonesian" ? "id" : c.lang === "en" || c.lang === "english" ? "en" : "";
+        if (!lang || seen.has(lang)) continue;
+        if (type === "tv" && c.season != null && c.episode != null) {
+          if (Number(c.season) !== Number(season) || Number(c.episode) !== Number(episode)) continue;
+        }
+        seen.add(lang);
+        out.push({ language: lang, url: c.url });
+        if (out.length === 2) break;
+      }
+      if (out.length === 2) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
 
 // ─── vidlink.pro token mint (pure sodium, <1ms) ────────────────────
 const VIDLINK_KEY_HEX =
@@ -447,76 +537,94 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
     }
   }
 
-  // ─── OpenSubtitles fallback ────────────────────────────────────────
+  // ─── Subtitle fallback (SubDL primary, OpenSubtitles gap-fill) ─────
   // GET /subtitles?tmdbId=933260&type=movie&season=1&episode=1
-  // Returns [{language, url}] for Indonesian + English subtitles from
-  // OpenSubtitles (best file per language by download count). The VTT for
-  // each file is downloaded once, cached at the edge 24h, and served from
-  // /subtitles/vtt?file_id=... (stable URL — the signed download link
-  // expires). Without secrets configured, returns {subtitles: []}.
+  // Returns [{language, url}] for Indonesian + English subtitles. SubDL is
+  // tried first (free: 2,000 searches + 50 downloads/day, one API key, no
+  // login); OpenSubtitles fills any missing language (only if its 3
+  // secrets are configured). Each file is downloaded once, converted
+  // SRT→VTT, cached at the edge 24h, and served from /subtitles/vtt
+  // (stable URL — signed download links expire). Without any secrets,
+  // returns {subtitles: []}.
   if (path === "/subtitles" || path === "/subtitles/") {
     const tmdbId = url.searchParams.get("tmdbId");
     const type = url.searchParams.get("type") || "movie";
     const season = url.searchParams.get("season") || "1";
     const episode = url.searchParams.get("episode") || "1";
-    const apiKey = osSecret("OPENSUBTITLES_API_KEY", env);
-    if (!tmdbId || !apiKey) {
+    if (!tmdbId) {
       return Response.json({ subtitles: [] }, { headers: corsHeaders });
     }
 
     const cache = (caches as any).default;
-    const listReq = new Request(`https://nobar-cdn-proxy.internal/os-list:${type}:${tmdbId}:${season}:${episode}`);
+    const listReq = new Request(`https://nobar-cdn-proxy.internal/sub-list:${type}:${tmdbId}:${season}:${episode}`);
     const listCached = await cache.match(listReq);
     if (listCached) {
       return new Response(listCached.body, { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
+    const subtitles: Array<{ language: string; url: string }> = [];
+    const have = new Set<string>();
+    const vttHeaders = () => {
+      const h = new Headers(corsHeaders);
+      h.set("Content-Type", "text/vtt; charset=utf-8");
+      h.set("Cache-Control", "public, max-age=86400");
+      return h;
+    };
+
     try {
-      const q = new URLSearchParams({ tmdb_id: tmdbId, languages: "id,en", order_by: "download_count", order_direction: "desc" });
-      if (type === "tv") {
-        q.set("type", "episode");
-        q.set("season_number", season);
-        q.set("episode_number", episode);
-      } else {
-        q.set("type", "movie");
-      }
-      const searchRes = await fetch(`${OS_API}/subtitles?${q}`, {
-        headers: { "Api-Key": apiKey, "User-Agent": "Nobar" },
-        signal: AbortSignal.timeout(12000),
-      });
-      if (!searchRes.ok) {
-        return Response.json({ subtitles: [] }, { headers: corsHeaders });
-      }
-      const searchData: any = await searchRes.json();
-      const results: any[] = searchData.data || [];
-
-      // Best file per language (results are ordered by download_count desc).
-      const bestByLang = new Map<string, number>();
-      for (const r of results) {
-        const lang = String(r.attributes?.language || "").toLowerCase();
-        if ((lang === "id" || lang === "en") && !bestByLang.has(lang)) {
-          const file = (r.attributes?.files || [])[0];
-          if (file?.file_id) bestByLang.set(lang, file.file_id);
-        }
-      }
-      if (bestByLang.size === 0) {
-        return Response.json({ subtitles: [] }, { headers: corsHeaders });
-      }
-
-      const subtitles: Array<{ language: string; url: string }> = [];
-      for (const [lang, fileId] of bestByLang) {
-        const label = lang === "id" ? "Bahasa Indonesia" : "English";
-        const vttReq = new Request(`https://nobar-cdn-proxy.internal/os-vtt:${fileId}`);
-        const vttCached = await cache.match(vttReq);
-        if (!vttCached) {
-          const vtt = await osDownloadVtt(fileId, env);
+      // 1) SubDL first.
+      const subdlKey = osSecret("SUBDL_API_KEY", env);
+      for (const s of await subdlSearch(tmdbId, type, season, episode, env)) {
+        const label = s.language === "id" ? "Bahasa Indonesia" : "English";
+        const vttReq = new Request(`https://nobar-cdn-proxy.internal/subdl-vtt:${s.url}`);
+        if (!(await cache.match(vttReq))) {
+          const vtt = await fetchSubtitleVttText(s.url, subdlKey);
           if (!vtt) continue;
-          const vttHeaders = new Headers(corsHeaders);
-          vttHeaders.set("Content-Type", "text/vtt; charset=utf-8");
-          vttHeaders.set("Cache-Control", "public, max-age=86400");
-          await cache.put(vttReq, new Response(vtt, { headers: vttHeaders })).catch(() => {});
+          await cache.put(vttReq, new Response(vtt, { headers: vttHeaders() })).catch(() => {});
         }
-        subtitles.push({ language: label, url: `${url.origin}/subtitles/vtt?file_id=${fileId}` });
+        subtitles.push({ language: label, url: `${url.origin}/subtitles/vtt?src=subdl&url=${encodeURIComponent(s.url)}` });
+        have.add(s.language);
+      }
+
+      // 2) OpenSubtitles fills any missing language.
+      const osKey = osSecret("OPENSUBTITLES_API_KEY", env);
+      if (have.size < 2 && osKey) {
+        const q = new URLSearchParams({ tmdb_id: tmdbId, languages: "id,en", order_by: "download_count", order_direction: "desc" });
+        if (type === "tv") {
+          q.set("type", "episode");
+          q.set("season_number", season);
+          q.set("episode_number", episode);
+        } else {
+          q.set("type", "movie");
+        }
+        const searchRes = await fetch(`${OS_API}/subtitles?${q}`, {
+          headers: { "Api-Key": osKey, "User-Agent": "Nobar" },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (searchRes.ok) {
+          const searchData: any = await searchRes.json();
+          const results: any[] = searchData.data || [];
+          // Best file per language (results are ordered by download_count desc).
+          const bestByLang = new Map<string, number>();
+          for (const r of results) {
+            const lang = String(r.attributes?.language || "").toLowerCase();
+            if ((lang === "id" || lang === "en") && !have.has(lang) && !bestByLang.has(lang)) {
+              const file = (r.attributes?.files || [])[0];
+              if (file?.file_id) bestByLang.set(lang, file.file_id);
+            }
+          }
+          for (const [lang, fileId] of bestByLang) {
+            const label = lang === "id" ? "Bahasa Indonesia" : "English";
+            const vttReq = new Request(`https://nobar-cdn-proxy.internal/os-vtt:${fileId}`);
+            if (!(await cache.match(vttReq))) {
+              const vtt = await osDownloadVtt(fileId, env);
+              if (!vtt) continue;
+              await cache.put(vttReq, new Response(vtt, { headers: vttHeaders() })).catch(() => {});
+            }
+            subtitles.push({ language: label, url: `${url.origin}/subtitles/vtt?src=os&file_id=${fileId}` });
+            have.add(lang);
+          }
+        }
       }
 
       const out = Response.json({ subtitles }, { headers: corsHeaders });
@@ -527,18 +635,38 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
     }
   }
 
-  // GET /subtitles/vtt?file_id={id} — serve cached VTT (re-download on miss).
+  // GET /subtitles/vtt?src=subdl&url={encoded}  OR  ?src=os&file_id={id}
+  // (bare ?file_id= also works — old OpenSubtitles URLs). Serves a cached
+  // VTT, re-downloading on edge-cache miss.
   if (path === "/subtitles/vtt") {
+    const src = url.searchParams.get("src") || "os";
+    const cache = (caches as any).default;
+    const vttHeaders = new Headers(corsHeaders);
+    vttHeaders.set("Content-Type", "text/vtt; charset=utf-8");
+    vttHeaders.set("Cache-Control", "public, max-age=86400");
+    if (src === "subdl") {
+      const dlUrl = url.searchParams.get("url") || "";
+      if (!dlUrl) {
+        return Response.json({ error: "url required" }, { status: 400, headers: corsHeaders });
+      }
+      const vttReq = new Request(`https://nobar-cdn-proxy.internal/subdl-vtt:${dlUrl}`);
+      const cached = await cache.match(vttReq);
+      if (cached) {
+        return new Response(cached.body, { status: 200, headers: vttHeaders });
+      }
+      const vtt = await fetchSubtitleVttText(dlUrl, osSecret("SUBDL_API_KEY", env));
+      if (!vtt) {
+        return Response.json({ error: "subtitles unavailable" }, { status: 502, headers: corsHeaders });
+      }
+      await cache.put(vttReq, new Response(vtt, { headers: vttHeaders })).catch(() => {});
+      return new Response(vtt, { status: 200, headers: vttHeaders });
+    }
     const fileId = url.searchParams.get("file_id");
     if (!fileId) {
       return Response.json({ error: "file_id required" }, { status: 400, headers: corsHeaders });
     }
-    const cache = (caches as any).default;
     const vttReq = new Request(`https://nobar-cdn-proxy.internal/os-vtt:${fileId}`);
     const cached = await cache.match(vttReq);
-    const vttHeaders = new Headers(corsHeaders);
-    vttHeaders.set("Content-Type", "text/vtt; charset=utf-8");
-    vttHeaders.set("Cache-Control", "public, max-age=86400");
     if (cached) {
       return new Response(cached.body, { status: 200, headers: vttHeaders });
     }

@@ -1092,6 +1092,32 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
     );
   }
 
+  // Debug endpoint: fetch a URL and return status + snippet
+  if (path === "/videonode/scrape") {
+    const targetUrl = url.searchParams.get("url") || "";
+    if (!targetUrl) return Response.json({ error: "url required" }, { headers: corsHeaders });
+    try {
+      const res = await fetch(targetUrl, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+          "Accept": "text/html",
+        },
+        redirect: "follow",
+      });
+      const html = await res.text();
+      const m = html.match(/videonode\.de\/iframe3\/(p2p|cast|hydrax)\/[A-Za-z0-9_-]+/);
+      return Response.json({
+        status: res.status,
+        length: html.length,
+        hasCfChallenge: html.includes("Just a moment"),
+        videonodeUrl: m ? m[0] : null,
+        snippet: html.substring(0, 500),
+      }, { headers: corsHeaders });
+    } catch (e: any) {
+      return Response.json({ error: e.message }, { headers: corsHeaders });
+    }
+  }
+
   // Direct resolve by videonode.de ID (when caller already knows the ID)
   if (path === "/videonode/play") {
     const id = url.searchParams.get("id") || "";
@@ -1576,9 +1602,6 @@ try {
 async function videonodeSearch(title: string, year: string): Promise<string | null> {
   const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
   
-  // Build search URL for lk21.de
-  // lk21.de redirects to tv13.lk21official.cc (both behind CF challenge)
-  // Try multiple slug patterns for the movie
   const norm = (s: string) => s.toLowerCase()
     .replace(/[''`]/g, "")
     .replace(/[:;,.!?()]/g, " ")
@@ -1592,70 +1615,87 @@ async function videonodeSearch(title: string, year: string): Promise<string | nu
     ? [`${baseSlug}-${year}`, baseSlug]
     : [baseSlug];
   
-  // Try direct movie URL patterns on lk21.de
-  // lk21.de uses /movie/<slug>/ path
+  // Domains to try (in order):
+  // 1. tv13.lk21official.cc — the actual backend (lk21.de redirects here)
+  // 2. lk21.de — redirects to tv13.lk21official.cc
+  // CF Workers might have different IP reputation → may bypass CF challenge
+  const domains = [
+    "https://tv13.lk21official.cc",
+    "https://lk21.de",
+  ];
+  
+  // URL patterns to try per domain:
+  // - /<slug> (tv13 direct pattern, no /movie/ prefix)
+  // - /movie/<slug>/ (lk21.de pattern)
+  const urlPatterns = [
+    (slug: string) => `/${slug}`,
+    (slug: string) => `/${slug}/`,
+    (slug: string) => `/movie/${slug}/`,
+    (slug: string) => `/movie/${slug}`,
+  ];
+  
   for (const slug of slugVariants) {
-    for (const path of [`/movie/${slug}/`]) {
-      try {
-        const movieUrl = `https://lk21.de${path}`;
-        const res = await fetch(movieUrl, {
-          headers: {
-            "User-Agent": UA,
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "en-US,en;q=0.9",
-          },
-          redirect: "follow",
-        });
-        if (!res.ok) continue;
-        const html = await res.text();
-        
-        // Check for CF challenge
-        if (html.includes("Just a moment") || html.includes("cf-challenge")) continue;
-        
-        // Extract videonode.de iframe URL
-        const m = html.match(/https:\/\/videonode\.de\/iframe3\/(p2p|cast|hydrax)\/[A-Za-z0-9_-]+/);
-        if (m) return m[0];
-      } catch {
-        // try next
+    for (const domain of domains) {
+      for (const pattern of urlPatterns) {
+        try {
+          const movieUrl = `${domain}${pattern(slug)}`;
+          const res = await fetch(movieUrl, {
+            headers: {
+              "User-Agent": UA,
+              "Accept": "text/html,application/xhtml+xml",
+              "Accept-Language": "en-US,en;q=0.9",
+            },
+            redirect: "follow",
+          });
+          if (!res.ok) continue;
+          const html = await res.text();
+          
+          // Check for CF challenge
+          if (html.includes("Just a moment") || html.includes("cf-challenge")) continue;
+          
+          // Extract videonode.de iframe URL
+          const m = html.match(/https:\/\/videonode\.de\/iframe3\/(p2p|cast|hydrax)\/[A-Za-z0-9_-]+/);
+          if (m) return m[0];
+        } catch {
+          // try next
+        }
       }
     }
   }
   
-  // If direct URLs failed (CF challenge), try search page
-  try {
-    const searchUrl = `https://lk21.de/?s=${encodeURIComponent(title)}`;
-    const res = await fetch(searchUrl, {
-      headers: {
-        "User-Agent": UA,
-        "Accept": "text/html",
-      },
-      redirect: "follow",
-    });
-    if (res.ok) {
+  // If direct URLs failed, try search page
+  for (const domain of domains) {
+    try {
+      const searchUrl = `${domain}/?s=${encodeURIComponent(title)}`;
+      const res = await fetch(searchUrl, {
+        headers: { "User-Agent": UA, "Accept": "text/html" },
+        redirect: "follow",
+      });
+      if (!res.ok) continue;
       const html = await res.text();
-      if (!html.includes("Just a moment")) {
-        // Find movie links
-        const movieLinks = html.match(/href="https:\/\/lk21\.de\/movie\/([^"\/]+)\/?"/g);
-        if (movieLinks) {
-          for (const link of movieLinks.slice(0, 5)) {
-            const slug = link.match(/movie\/([^"\/]+)/)?.[1];
-            if (!slug) continue;
-            // Fetch movie page → extract videonode iframe
-            const movieRes = await fetch(`https://lk21.de/movie/${slug}/`, {
-              headers: { "User-Agent": UA, "Accept": "text/html" },
-              redirect: "follow",
-            });
-            if (!movieRes.ok) continue;
-            const movieHtml = await movieRes.text();
-            if (movieHtml.includes("Just a moment")) continue;
-            const m = movieHtml.match(/https:\/\/videonode\.de\/iframe3\/(p2p|cast|hydrax)\/[A-Za-z0-9_-]+/);
-            if (m) return m[0];
-          }
+      if (html.includes("Just a moment")) continue;
+      
+      // Find movie links
+      const movieLinks = html.match(/href="https:\/\/(?:lk21\.de|tv13\.lk21official\.cc)\/(?:movie\/)?([^"\/]+)\/?"/g);
+      if (movieLinks) {
+        for (const link of movieLinks.slice(0, 5)) {
+          const slug = link.match(/\/(?:movie\/)?([^"\/]+)/)?.[1];
+          if (!slug) continue;
+          // Fetch movie page → extract videonode iframe
+          const movieRes = await fetch(`${domain}/${slug}`, {
+            headers: { "User-Agent": UA, "Accept": "text/html" },
+            redirect: "follow",
+          });
+          if (!movieRes.ok) continue;
+          const movieHtml = await movieRes.text();
+          if (movieHtml.includes("Just a moment")) continue;
+          const m = movieHtml.match(/https:\/\/videonode\.de\/iframe3\/(p2p|cast|hydrax)\/[A-Za-z0-9_-]+/);
+          if (m) return m[0];
         }
       }
+    } catch {
+      // search failed
     }
-  } catch {
-    // search failed
   }
   
   return null;

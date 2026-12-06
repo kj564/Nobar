@@ -109,22 +109,27 @@ export async function fetchTVTrendingClient(
 
 // ─── Search ─────────────────────────────────────────────────────────────
 //
-// Note: server-side searchMovies() uses /search/multi (movies + tv) and
-// filters out people. The migration spec calls for /search/movie here,
-// which returns movies only — simpler and cheaper, no client-side media_type
-// filtering needed. Each result is typed as TMDBMovie (same as server).
+// Uses /search/multi (movies + tv), mirroring server-side searchMovies().
+// (2026-12-06) This used /search/movie, so TV series never appeared in
+// search results even though /search page + HomeClient already render
+// SeriesCard for media_type === "tv". People results are filtered out.
 
 export async function searchMoviesClient(
   query: string,
   page = 1
 ): Promise<TMDBPaged<TMDBMovie>> {
-  const data = await tmdbGetClient<TMDBPaged<TMDBMovie>>("/search/movie", {
+  const data = await tmdbGetClient<TMDBPaged<TMDBMovie>>("/search/multi", {
     query,
     page,
     include_adult: false,
   });
-  // Filter out fake/spam entries (no poster).
-  data.results = (data.results || []).filter((m) => m.poster_path);
+  // Filter out people + fake/spam entries (no poster).
+  data.results = (data.results || []).filter(
+    (m) =>
+      m.media_type !== "person" &&
+      (m.media_type === "movie" || m.media_type === "tv") &&
+      m.poster_path
+  );
   return data;
 }
 

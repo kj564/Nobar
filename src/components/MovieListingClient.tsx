@@ -5,10 +5,11 @@ import { X } from "lucide-react";
 import {
   type TMDBMovie,
   type TMDBPaged,
+  type TMDBSeries,
   type Category,
 } from "@/lib/tmdb";
 import { fetchTrendingClient, searchMoviesClient, fetchByGenreClient } from "@/lib/tmdb-client";
-import { MovieCard } from "@/components/MovieCard";
+import { MovieCard, SeriesCard } from "@/components/MovieCard";
 import { Navbar } from "@/components/Navbar";
 
 type MovieListingClientProps = {
@@ -201,9 +202,13 @@ export function MovieListingClient({ categories }: MovieListingClientProps) {
           <p className="text-center text-gray-400 py-12">Tidak ada film untuk kategori ini.</p>
         ) : (
           <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
-            {movies.map((m) => (
-              <MovieCard key={m.id} movie={m} />
-            ))}
+            {movies.map((m) =>
+              m.media_type === "tv" ? (
+                <SeriesCard key={`tv-${m.id}`} series={m as TMDBSeries} />
+              ) : (
+                <MovieCard key={`mv-${m.id}`} movie={m} />
+              )
+            )}
           </div>
         )}
 

@@ -57,8 +57,9 @@ function SearchContent() {
       const data = await searchMoviesClient(q, targetPage);
       if (append) {
         setResults((prev) => {
-          const existing = new Set(prev.map((m) => m.id));
-          return [...prev, ...data.results.filter((m) => !existing.has(m.id))];
+          // Key by media_type + id: a movie and a series can share an id.
+          const existing = new Set(prev.map((m) => `${m.media_type || "movie"}-${m.id}`));
+          return [...prev, ...data.results.filter((m) => !existing.has(`${m.media_type || "movie"}-${m.id}`))];
         });
       } else {
         setResults(data.results || []);

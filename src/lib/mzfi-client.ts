@@ -59,13 +59,21 @@ function mzfiHeaders(token?: string): Record<string, string> {
 }
 
 // Get token from h5-api.aoneroom.com /home endpoint.
-// h5-api returns ACAO: <specific-origin> + ACAC: true → credentials:include works!
-// This means Set-Cookie (token) from /home IS stored by browser for h5-api domain.
-// Subsequent /subject/play with credentials:include sends the token cookie.
+// The token lives ONLY in the `x-user` response header (not in the body,
+// not in /user/profile). The header is exposed via
+// `Access-Control-Expose-Headers: *` — BUT browsers honor the `*` wildcard
+// ONLY for credential-less requests. With credentials:"include" the wildcard
+// exposes NOTHING, so res.headers.get("x-user") returns null (this is why
+// the token read failed in the browser while curl saw the header fine).
+// Fix (2026-12-06): fetch /home with credentials:"omit" so the `*` expose
+// applies and the token is readable. We don't need the Set-Cookie from this
+// call — search/play authenticate with the Bearer token (VM-proven), and
+// they still send credentials:"include" so any existing mb_token cookie
+// (e.g. from the user's own mzfi.me sessions) goes along too.
 async function getMzfiToken(): Promise<string | null> {
   try {
     const res = await fetch(`${MZFI_BASE}/wefeed-h5api-bff/home?page=1`, {
-      credentials: "include",
+      credentials: "omit",
       headers: mzfiHeaders(),
     });
     if (!res.ok) { mdbg(`token: /home HTTP ${res.status}`); return null; }

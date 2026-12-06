@@ -135,20 +135,15 @@ async function searchMzfi(
     // exactly, return null: falling back to items[0] plays the WRONG movie
     // (e.g. "The Matrix" → "The Matrix Reloaded", "The Brown Bunny" →
     // "Anatomy of Hell").
-    // Match the wanted title against the search results. Catalog titles
-    // often carry a year suffix ("The Matrix (1999)") or are a longer
-    // variant ("The Matrix Resurrections"), so normalize by stripping a
-    // trailing year, then accept an exact match first and the shortest
-    // prefix match next (preferring the year match when present).
-    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/(19|20)\d{2}$/, "");
+    // Match the wanted title exactly after normalization. Catalog titles
+    // often carry a bracket/paren qualifier ("The Brown Bunny [Indonesian]",
+    // "The Matrix (1999)") or a year suffix — strip those before comparing.
+    // Do NOT prefix-match: "The Matrix" must never resolve to
+    // "The Matrix Reloaded" (a different film). Only the exact title (after
+    // qualifier-stripping) is accepted.
+    const norm = (s: string) => s.toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g, "").replace(/[^a-z0-9]/g, "").replace(/(19|20)\d{2}$/, "");
     const wantNorm = norm(title);
-    let best = items.find((item: any) => norm(item.title || "") === wantNorm);
-    if (!best) {
-      const prefixed = items
-        .filter((item: any) => norm(item.title || "").startsWith(wantNorm))
-        .sort((a: any, b: any) => norm(a.title || "").length - norm(b.title || "").length);
-      best = prefixed[0] || null;
-    }
+    const best = items.find((item: any) => norm(item.title || "") === wantNorm);
     if (!best) {
       mdbg(`search: no match for "${title}" in ${items.length} items: ${items.slice(0, 4).map((i: any) => i.title).join(" | ")}`);
       return null;
@@ -196,6 +191,14 @@ async function playMzfi(
   try {
     const res = await fetch(playUrl, {
       credentials: "include",
+      // The mzfi site requests play from its own play page, so its Referer
+      // is mzfi.me. The play endpoint may gate on Referer (anti-hotlinking):
+      // our Referer is nobar-6lc.pages.dev. Send the mzfi play-page URL as
+      // the referrer — the browser's policy sends just the origin
+      // (https://mzfi.me/) for this cross-origin request. Origin stays ours
+      // (not forgeable); if the gate checks Origin instead, this won't help
+      // and the debug panel will still show hasResource=false.
+      referrer: `https://mzfi.me/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}`,
       headers: mzfiHeaders(token),
     });
     const data = await res.json();

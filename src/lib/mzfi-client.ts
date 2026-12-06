@@ -24,6 +24,40 @@
 
 const MZFI_BASE = "https://h5-api.aoneroom.com"; // NOT mzfi.me (429s CF Worker)
 
+// Debug trace (read by NativePlayer when ?debug=1).
+const mzfiDebugLog: string[] = [];
+export function getMzfiDebug(): string[] { return [...mzfiDebugLog]; }
+export function clearMzfiDebug() { mzfiDebugLog.length = 0; }
+function mdbg(line: string) { mzfiDebugLog.push(line); console.log("[MZFI-DBG]", line); }
+
+// The official mzfi/movieboxhd web client sends this header set on EVERY
+// h5-api call (found by RE of the play-page bundle, 2026-12-06):
+//  - X-No-High-Risk-Restrict: 0 — injected by a global fetch patcher on all
+//    /wefeed-h5api-bff/* + /wefeed-h5-bff/* requests.
+//  - x-request-lang — set by the client's fetch wrapper.
+//  - X-Client-Info: {"timezone": "<IANA tz>"} — client fingerprint.
+//  - X-Source — traffic source / channel.
+//  - X-Vip-Restrict: 1 — default (Kr(): "0" only when ?vip=1 in the URL).
+// Preflight verified 2026-12-06: h5-api allows ALL of these from
+// nobar-6lc.pages.dev (ACAH echoes the full set), so the browser can send
+// them. Our client previously sent only Authorization — the missing
+// fingerprint is the prime suspect for why /subject/play returns
+// hasResource:false to us while the mzfi site plays the same title.
+function mzfiHeaders(token?: string): Record<string, string> {
+  let tz = "Asia/Jakarta";
+  try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || tz; } catch {}
+  const h: Record<string, string> = {
+    Accept: "application/json",
+    "X-No-High-Risk-Restrict": "0",
+    "x-request-lang": "en",
+    "X-Client-Info": JSON.stringify({ timezone: tz }),
+    "X-Source": "mzfi",
+    "X-Vip-Restrict": "1",
+  };
+  if (token) h.Authorization = `Bearer ${token}`;
+  return h;
+}
+
 // Get token from h5-api.aoneroom.com /home endpoint.
 // h5-api returns ACAO: <specific-origin> + ACAC: true → credentials:include works!
 // This means Set-Cookie (token) from /home IS stored by browser for h5-api domain.
@@ -32,13 +66,15 @@ async function getMzfiToken(): Promise<string | null> {
   try {
     const res = await fetch(`${MZFI_BASE}/wefeed-h5api-bff/home?page=1`, {
       credentials: "include",
-      headers: { Accept: "application/json" },
+      headers: mzfiHeaders(),
     });
-    if (!res.ok) return null;
+    if (!res.ok) { mdbg(`token: /home HTTP ${res.status}`); return null; }
     const xUser = res.headers.get("x-user") || "";
     const m = xUser.match(/"token":"([^"]+)"/);
+    mdbg(m ? "token: ok" : "token: no token in x-user header");
     return m ? m[1] : null;
-  } catch {
+  } catch (e) {
+    mdbg(`token: fetch error ${String(e).slice(0, 60)}`);
     return null;
   }
 }
@@ -53,13 +89,14 @@ async function searchMzfi(
       method: "POST",
       credentials: "include",
       headers: {
+        ...mzfiHeaders(token),
         "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
       },
       body: JSON.stringify({ keyword: title, page: 1, perPage: 5 }),
     });
     const data = await res.json();
     const items = data?.data?.items || [];
+    mdbg(`search "${title}": HTTP ${res.status}, ${items.length} items`);
     if (items.length === 0) return null;
 
     // Match by normalized title — EXACT match only. If nothing matches
@@ -101,18 +138,23 @@ async function playMzfi(
   | { sources: Array<{ quality: string; url: string; provider: string; type: string }>; subtitles: any[] }
   | null
 > {
+  // The official client's MAIN play call sends NO streamSignType /
+  // supportCodecs (those only appear in a secondary helper for Hola/Lookr
+  // VPN browsers). Match the main call exactly.
   const seParam = kind === "tv" ? "1" : "0";
   const epParam = kind === "tv" ? "1" : "0";
-  const playUrl = `${MZFI_BASE}/wefeed-h5api-bff/subject/play?subjectId=${subjectId}&se=${seParam}&ep=${epParam}&detailPath=${detailPath}&streamSignType=1&supportCodecs%5Bh264%5D=1`;
+  const playUrl = `${MZFI_BASE}/wefeed-h5api-bff/subject/play?subjectId=${subjectId}&se=${seParam}&ep=${epParam}&detailPath=${detailPath}`;
 
   // 1) Browser-direct call to h5-api.
   try {
     const res = await fetch(playUrl, {
       credentials: "include",
-      headers: { Authorization: `Bearer ${token}` },
+      headers: mzfiHeaders(token),
     });
     const data = await res.json();
+    const hasResource = data?.data?.hasResource;
     const streams = data?.data?.streams || [];
+    mdbg(`play: HTTP ${res.status}, hasResource=${hasResource}, streams=${streams.length}, hls=${(data?.data?.hls || []).length}, dash=${(data?.data?.dash || []).length}`);
     const sources: Array<{ quality: string; url: string; provider: string; type: string }> = [];
     for (const s of streams) {
       if (s.url) {
@@ -220,6 +262,8 @@ export async function resolveMzfiClient(
   subtitles: any[];
 } | null> {
   try {
+    clearMzfiDebug();
+    mdbg(`resolve: "${title}" (${kind})`);
     console.log("[MZFI] Resolving:", title, year || "", kind);
     const token = await getMzfiToken();
     if (!token) {

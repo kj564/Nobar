@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { Play, Pause, Volume2, VolumeX, Maximize, Settings, Subtitles, Loader2, Gauge, Wifi } from "lucide-react";
-import { resolveStream, isStaticMode } from "@/lib/cdn-proxy";
+import { resolveStream, isStaticMode, getResolveDebug } from "@/lib/cdn-proxy";
 
 // Build a subtitle proxy URL that routes through the cdn-proxy Worker's
 // /subtitle endpoint. This converts SRT → WebVTT on the fly (browsers
@@ -79,6 +79,8 @@ type NativePlayerProps = {
 
 export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, year }: NativePlayerProps) {
   const [sources, setSources] = useState<StreamSource[]>([]);
+  // Resolve trace for ?debug=1 (shows which source step failed).
+  const [debugLines, setDebugLines] = useState<string[]>([]);
   const [dashSource, setDashSource] = useState<DashSource | null>(null);
   const [activeSource, setActiveSource] = useState<StreamSource | null>(null);
   const [usingDash, setUsingDash] = useState(false);
@@ -353,6 +355,7 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
         if (cancelled) return;
         
         setSources(data.sources || []);
+        setDebugLines(getResolveDebug());
         setDashSource(null); // DASH not supported in static mode (needs /api/proxy)
         // Subtitle URL handling:
         // vidlink.pro returns .srt files on cacdn.hakunaymatata.com. Browsers
@@ -1039,6 +1042,11 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
     return (
       <div className="relative bg-black aspect-video overflow-hidden rounded-lg flex items-center justify-center">
         <p className="text-sm text-gray-400">Stream not available.</p>
+        {typeof window !== "undefined" && new URLSearchParams(window.location.search).get("debug") === "1" && debugLines.length > 0 && (
+          <pre className="absolute bottom-2 left-2 right-2 text-[10px] leading-4 text-left text-green-300 bg-black/70 rounded p-2 overflow-auto max-h-32 whitespace-pre-wrap">
+            {debugLines.join("\n")}
+          </pre>
+        )}
       </div>
     );
   }

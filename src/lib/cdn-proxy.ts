@@ -17,6 +17,11 @@ async function getMzfiClient() {
   return resolveMzfiClient;
 }
 
+// Debug trace for ?debug=1 (read by NativePlayer). One line per resolve step.
+const resolveDebugLog: string[] = [];
+export function getResolveDebug(): string[] { return [...resolveDebugLog]; }
+function dbg(line: string) { resolveDebugLog.push(line); console.log("[NOBAR-DBG]", line); }
+
 // Subtitle fallback: when the resolved subtitles lack Indonesian/English,
 // ask the Worker for OpenSubtitles tracks (cached at the edge; [] when no
 // API key is configured). Merged + de-duplicated by language. Returns the
@@ -90,7 +95,33 @@ async function resolveStreamInner(
   subtitles: Array<{ language: string; url: string }>;
   embedUrl?: string | null;
 }> {
-  // ── PRIMARY: vidlink.pro via cdn-proxy Worker (reliable, server-side) ──
+  resolveDebugLog.length = 0;
+  dbg(`resolve: tmdb=${tmdbId} kind=${kind} title="${title || ""}"`);
+
+  // ── PRIMARY: mzfi / MovieBox (hakunaymatata) — full catalog, client-side ──
+  // Owner directive (2026-12-06): hakunaymatata is the MAIN source. mzfi is
+  // the full MovieBox catalog (same backend as vidlink, but a wider catalog —
+  // e.g. Chloe plays here while vidlink has nothing). Tried FIRST; vidlink
+  // (also hakunaymatata) is second, lk21 (putarin) last.
+  // mzfi API: token from /home x-user header, mb_token cookie for /subject/play.
+  // Returns bcdnxw stream URLs → SW intercepts + injects Referer: mzfi.me → 206.
+  if (kind === "movie" && title) {
+    try {
+      const mzfiClient = await getMzfiClient();
+      const mzfiMod = await import("./mzfi-client");
+      const mzfiResult = await mzfiClient(title, year, kind, season, episode);
+      for (const l of mzfiMod.getMzfiDebug()) dbg(`mzfi: ${l}`);
+      if (mzfiResult?.sources?.length) {
+        dbg(`mzfi: resolved ${mzfiResult.sources.length} sources`);
+        return { ...mzfiResult, subtitles: mzfiResult.subtitles || [] };
+      }
+      dbg("mzfi: no sources");
+    } catch (e) {
+      dbg(`mzfi: error ${String(e).slice(0, 80)}`);
+    }
+  }
+
+  // ── vidlink.pro via cdn-proxy Worker (hakunaymatata, server-side) ──
   // The Worker handles vidlink token mint + lk21 AES decryption + idlix scrape.
   // In static mode (CF Pages / GitHub Pages), NEXT_PUBLIC_CDN_PROXY_URL points
   // to the Worker; in dev, Next.js rewrites forward to localhost:3003.
@@ -113,12 +144,14 @@ async function resolveStreamInner(
 
   if (hasHls) {
     // HLS available → zero-egress ad-free path (hls.js direct from sacdn).
+    dbg("vidlink: HLS ok");
     return data;
   }
 
-  // ── No HLS → try lk21 first (ad-free HLS from putarin) ──
+  // ── No HLS → try lk21 (putarin, last resort) ──
   const lk21 = await tryLk21(title, year, kind);
   if (lk21) {
+    dbg("lk21: found");
     const vidlinkSubs = (data.subtitles || []).filter((s: any) => s?.url);
     if (vidlinkSubs.length > 0) {
       console.log(`[NOBAR] Merged ${vidlinkSubs.length} vidlink subtitles into lk21 source`);
@@ -126,31 +159,15 @@ async function resolveStreamInner(
     }
     return lk21;
   }
+  dbg("lk21: empty");
 
   // NOTE (2026-12-06): videonode.de search was REMOVED from the chain.
   // It discovered videonode IDs by scraping lk21.de, but lk21.de redirects
   // to tv13.lk21official.cc which serves a Cloudflare challenge to the
   // Worker — so /videonode/resolve always returns empty. The direct-ID
   // endpoint /videonode/play still exists for manual use.
-  // Chain is now: vidlink → lk21 → mzfi → vidlink MP4 (no embed fallback).
-
-  // ── lk21 didn't have it → try mzfi (ad-free, client-side) ──
-  // mzfi API: token from /home x-user header, mb_token cookie for /subject/play.
-  // Returns bcdnxw stream URLs → SW intercepts + injects Referer: mzfi.me → 206.
-  // AD-FREE: no iframe, no ads — plays directly in native <video> player.
-  if (kind === "movie" && title) {
-    try {
-      const mzfiClient = await getMzfiClient();
-      const mzfiResult = await mzfiClient(title, year, kind, season, episode);
-      if (mzfiResult?.sources?.length) {
-        console.log("[NOBAR] mzfi resolved:", mzfiResult.sources[0].provider);
-        const vidlinkSubs = (data.subtitles || []).filter((s: any) => s?.url);
-        return { ...mzfiResult, subtitles: vidlinkSubs.length > 0 ? vidlinkSubs : mzfiResult.subtitles };
-      }
-    } catch (e) {
-      console.warn("[NOBAR] mzfi resolve failed:", e);
-    }
-  }
+  // Chain is now: mzfi → vidlink → lk21 → vidlink MP4 (no embed fallback).
+  // (mzfi already ran first, above — not repeated here.)
 
   // ── lk21 didn't have it → try MP4-through-proxy (ad-free) ──
   // vidlink.pro returns MP4 sources on bcdn/bcdnxw.hakunaymatata.com, which
@@ -210,6 +227,7 @@ async function resolveStreamInner(
   // No direct source found. No embed fallback — owner rule: direct playback only.
   // The player shows "Stream not available" for these titles.
   console.log("[NOBAR] No direct sources for this title");
+  dbg("no direct sources");
   return { sources: [], subtitles: data.subtitles || [], embedUrl: null };
 }
 

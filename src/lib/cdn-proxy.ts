@@ -44,7 +44,7 @@ export async function resolveStream(
     // vidlink failed entirely → try lk21 immediately (if we have title/year).
     const lk21 = await tryLk21(title, year, kind);
     if (lk21) return lk21;
-    return { sources: [], subtitles: [], embedUrl: embedFallback(tmdbId, kind, season, episode) };
+    return { sources: [], subtitles: [], embedUrl: null };
   }
   const data = await res.json();
 
@@ -71,7 +71,7 @@ export async function resolveStream(
   // to tv13.lk21official.cc which serves a Cloudflare challenge to the
   // Worker — so /videonode/resolve always returns empty. The direct-ID
   // endpoint /videonode/play still exists for manual use.
-  // Chain is now: vidlink → lk21 → mzfi → vidlink MP4 → embed fallback.
+  // Chain is now: vidlink → lk21 → mzfi → vidlink MP4 (no embed fallback).
 
   // ── lk21 didn't have it → try mzfi (ad-free, client-side) ──
   // mzfi API: token from /home x-user header, mb_token cookie for /subject/play.
@@ -103,7 +103,7 @@ export async function resolveStream(
   // bcdn. → Worker /mp4-socket (no UA, TCP socket, 206)
   // bcdnxw. → external bcdnxw-proxy (non-CF IP, adds Referer:mzfi.me, 206)
   //   Set NEXT_PUBLIC_BCDNXW_PROXY_URL env var to your proxy URL.
-  //   If not set, bcdnxw falls through to error recovery → embed.
+  //   If not set, bcdnxw falls through to error recovery (next direct source).
   const mp4ProxyPath = isStaticMode ? "/mp4-socket" : "/mp4";
   const bcdnxwProxyUrl = process.env.NEXT_PUBLIC_BCDNXW_PROXY_URL || "";
   const mp4Sources = (data.sources || [])
@@ -146,11 +146,10 @@ export async function resolveStream(
     };
   }
 
-  // Last resort: vidlink.pro embed iframe (plays video, but HAS ADS).
-  // This happens when: lk21 doesn't have it + all MP4 sources are bcdnxw.
-  // Better to play with ads than not play at all.
-  console.log("[NOBAR] No playable sources, using vidlink embed (has ads)");
-  return { sources: [], subtitles: data.subtitles || [], embedUrl: embedFallback(tmdbId, kind, season, episode) };
+  // No direct source found. No embed fallback — owner rule: direct playback only.
+  // The player shows "Stream not available" for these titles.
+  console.log("[NOBAR] No direct sources for this title");
+  return { sources: [], subtitles: data.subtitles || [], embedUrl: null };
 }
 
 // Try lk21 resolver — returns null if not found or no title provided.
@@ -182,42 +181,11 @@ async function tryLk21(
   return null;
 }
 
-function embedFallback(
-  tmdbId: number,
-  kind: "movie" | "tv",
-  season: number,
-  episode: number
-): string {
-  return kind === "tv"
-    ? `https://vidlink.pro/tv/${tmdbId}/${season}/${episode}`
-    : `https://vidlink.pro/movie/${tmdbId}`;
-}
-
-export async function resolveIdlix(slug: string): Promise<string | null> {
-  const url = proxyUrl(`/idlix/${slug}`);
-  const res = await fetch(url);
-  if (!res.ok) return null;
-  const data = await res.json();
-  return data.embedUrl || null;
-}
-
 export async function fetchMzfiCatalog(): Promise<any> {
   const url = proxyUrl("/mzfi/catalog");
   const res = await fetch(url);
   if (!res.ok) return { trending: [], recommended: [] };
   return res.json();
-}
-
-export function buildIdlixSlug(title: string, year: string): string {
-  const slug = title
-    .toLowerCase()
-    .replace(/[''`]/g, "")
-    .replace(/[:;,\(\)\.\!\?]/g, " ")
-    .replace(/&/g, "and")
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-+|-+$/g, "");
-  return `${slug}-${year}`;
 }
 
 export { isStaticMode };

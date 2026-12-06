@@ -2,7 +2,7 @@
 
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
 import { Play, Pause, Volume2, VolumeX, Maximize, Settings, Subtitles, Loader2, Gauge, Wifi } from "lucide-react";
-import { resolveStream, resolveIdlix, buildIdlixSlug, isStaticMode } from "@/lib/cdn-proxy";
+import { resolveStream, isStaticMode } from "@/lib/cdn-proxy";
 
 // Build a subtitle proxy URL that routes through the cdn-proxy Worker's
 // /subtitle endpoint. This converts SRT → WebVTT on the fly (browsers
@@ -85,8 +85,6 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
   const [subtitles, setSubtitles] = useState<Subtitle[]>([]);
   const [activeSubtitle, setActiveSubtitle] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
-  const [embedUrl, setEmbedUrl] = useState<string | null>(null);
-  const [useEmbed, setUseEmbed] = useState(false);
   const [showSettings, setShowSettings] = useState("");
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(true);  // start muted for autoplay
@@ -345,7 +343,6 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
     setSources([]);
     setDashSource(null);
     setActiveSource(null);
-    setEmbedUrl(null);
     setUsingDash(false);
 
     // Use CDN proxy resolver (works in both dev + GitHub Pages static mode).
@@ -354,14 +351,6 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
     resolveStream(tmdbId, kind, season, episode, title, year)
       .then(async (data) => {
         if (cancelled) return;
-        
-        // If CDN proxy returned an embedUrl (Idlix fallback for MP4-only movies)
-        if (data.embedUrl) {
-          setEmbedUrl(data.embedUrl);
-          setUseEmbed(true);
-          setLoading(false);
-          return;
-        }
         
         setSources(data.sources || []);
         setDashSource(null); // DASH not supported in static mode (needs /api/proxy)
@@ -419,43 +408,13 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
             setActiveSource(best);
           }
         }
-        if (!data.sources?.length) {
-          // No direct sources — try Idlix vidhide embed fallback (movies only)
-          if (kind === "movie") {
-            // Need title + year for slug — fetch from TMDB (CORS-open, direct browser call)
-            try {
-              const tmdbRes = await fetch(
-                `https://api.themoviedb.org/3/movie/${tmdbId}?api_key=${process.env.NEXT_PUBLIC_TMDB_API_KEY || ""}`,
-                { signal: AbortSignal.timeout(5000) }
-              );
-              if (tmdbRes.ok) {
-                const tmdbData = await tmdbRes.json();
-                const title = tmdbData.title || tmdbData.name || "";
-                const year = (tmdbData.release_date || "").slice(0, 4);
-                if (title && year) {
-                  const slug = buildIdlixSlug(title, year);
-                  const embedUrl = await resolveIdlix(slug);
-                  if (embedUrl) {
-                    setEmbedUrl(embedUrl);
-                    setUseEmbed(true);
-                    console.log("[NOBAR] Idlix vidhide embed:", slug);
-                  }
-                }
-              }
-            } catch (e) {
-              console.warn("[NOBAR] Idlix fallback failed:", e);
-            }
-          }
-        }
+        // No direct sources — the player shows "Stream not available".
+        // (Idlix vidhide embed fallback removed 2026-12-06: no embeds.)
       })
-      .catch(() => {
+      .catch((e) => {
         if (cancelled) return;
-        // Last resort: vidlink.pro embed iframe
-        setEmbedUrl(kind === "tv" && season && episode
-          ? `https://vidlink.pro/tv/${tmdbId}/${season}/${episode}`
-          : `https://vidlink.pro/movie/${tmdbId}`
-        );
-        setUseEmbed(true);
+        // No embed fallback — direct playback only. Player shows "Stream not available".
+        console.warn("[NOBAR] resolveStream failed:", e);
       })
       .finally(() => { if (!cancelled) setLoading(false); });
 
@@ -547,23 +506,22 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
       playing: () => setBuffering(false),
       canplay: () => setBuffering(false),
       volumechange: () => { setMuted(v.muted); setVolume(v.volume); },
-      // ERROR RECOVERY: if MP4 source fails (bcdnxw 429, network error),
-      // auto-fallback to vidlink embed (has ads, but at least plays).
+      // ERROR RECOVERY: if the active direct source fails (bcdnxw 429,
+      // network error, format issue), try the next direct source in the
+      // list. No embed fallback — direct playback only. When the list is
+      // exhausted, clear the source so the player shows "Stream not available".
       error: () => {
         const e = v.error;
         if (!e) return;
-        console.warn("[NOBAR] Video error:", e.code, "src="+v.src.slice(0,60));
-        // Code 4 = MEDIA_ERR_SRC_NOT_SUPPORTED (bcdnxw 429, format issue, etc.)
-        // Code 2 = MEDIA_ERR_NETWORK
-        // Only fallback once — don't infinite loop.
-        if (!useEmbed && !embedUrl) {
-          console.log("[NOBAR] Auto-fallback to vidlink embed");
-          const fb = kind === "tv" && season && episode
-            ? `https://vidlink.pro/tv/${tmdbId}/${season}/${episode}`
-            : `https://vidlink.pro/movie/${tmdbId}`;
-          setEmbedUrl(fb);
-          setUseEmbed(true);
-          setLoading(false);
+        console.warn("[NOBAR] Video error:", e.code, "src=" + v.src.slice(0, 60));
+        // Code 4 = MEDIA_ERR_SRC_NOT_SUPPORTED, Code 2 = MEDIA_ERR_NETWORK.
+        const next = sources.find((s) => s.url !== activeSource?.url);
+        if (next) {
+          console.log("[NOBAR] Trying next direct source:", next.provider, next.quality);
+          setActiveSource(next);
+        } else {
+          console.log("[NOBAR] No more direct sources — showing unavailable state");
+          setActiveSource(null);
         }
       },
     };
@@ -1072,25 +1030,6 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
       <div className="relative bg-black aspect-video overflow-hidden rounded-lg flex items-center justify-center">
         <Loader2 className="w-10 h-10 text-brand-500 animate-spin" />
         <span className="absolute bottom-4 text-sm text-gray-400">Loading stream…</span>
-      </div>
-    );
-  }
-
-  // Embed fallback (only when no direct stream available)
-  if (useEmbed && embedUrl) {
-    return (
-      <div className="space-y-2">
-        <div className="relative bg-black aspect-video overflow-hidden rounded-lg">
-          <iframe
-            title={`${title} — Player`}
-            className="absolute inset-0 w-full h-full"
-            src={embedUrl}
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
-            allowFullScreen
-            referrerPolicy="no-referrer"
-          />
-        </div>
-        <p className="text-xs text-gray-500">Embed player — direct stream not available for this title.</p>
       </div>
     );
   }

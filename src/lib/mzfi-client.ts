@@ -43,6 +43,18 @@ function mdbg(line: string) { mzfiDebugLog.push(line); console.log("[MZFI-DBG]",
 // them. Our client previously sent only Authorization — the missing
 // fingerprint is the prime suspect for why /subject/play returns
 // hasResource:false to us while the mzfi site plays the same title.
+// X-Source value: the mzfi play page sends a reactive ref whose literal is
+// not recoverable from its bundles (not "mzfi" anywhere in them; candidates
+// are "h5"/"web"/utm_source). Default "mzfi"; override in the browser with
+// ?xsource=<value> to test candidates without redeploying.
+export function mzfiXSource(): string {
+  try {
+    const qs = new URLSearchParams(window.location.search).get("xsource");
+    if (qs) return qs;
+  } catch {}
+  return "mzfi";
+}
+
 function mzfiHeaders(token?: string): Record<string, string> {
   let tz = "Asia/Jakarta";
   try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || tz; } catch {}
@@ -51,7 +63,7 @@ function mzfiHeaders(token?: string): Record<string, string> {
     "X-No-High-Risk-Restrict": "0",
     "x-request-lang": "en",
     "X-Client-Info": JSON.stringify({ timezone: tz }),
-    "X-Source": "mzfi",
+    "X-Source": mzfiXSource(),
     "X-Vip-Restrict": "1",
   };
   if (token) h.Authorization = `Bearer ${token}`;
@@ -65,13 +77,25 @@ function mzfiHeaders(token?: string): Record<string, string> {
 // ONLY for credential-less requests. With credentials:"include" the wildcard
 // exposes NOTHING, so res.headers.get("x-user") returns null (this is why
 // the token read failed in the browser while curl saw the header fine).
-// Fix (2026-12-06): fetch /home with credentials:"omit" so the `*` expose
-// applies and the token is readable. We don't need the Set-Cookie from this
-// call — search/play authenticate with the Bearer token (VM-proven), and
-// they still send credentials:"include" so any existing mb_token cookie
-// (e.g. from the user's own mzfi.me sessions) goes along too.
+// Two fetches, for two different jobs:
+//  1. credentials:"include" — stores the /home Set-Cookie (`token` cookie)
+//     on h5-api.aoneroom.com, so the later search/play requests send it
+//     (the mzfi site's own play request sends this cookie; ours didn't,
+//     because the credentials:"omit" fetch below never stores it).
+//  2. credentials:"omit" — the `*` expose wildcard applies, so the
+//     x-user header is readable and we get the Bearer token.
+// Search/play authenticate with the Bearer token (VM-proven) and still send
+// credentials:"include" so the stored cookie goes along too.
 async function getMzfiToken(): Promise<string | null> {
   try {
+    // 1) Store the /home cookie (ignore its headers — wildcard not honored).
+    try {
+      await fetch(`${MZFI_BASE}/wefeed-h5api-bff/home?page=1`, {
+        credentials: "include",
+        headers: mzfiHeaders(),
+      });
+    } catch {}
+    // 2) Read the token from the x-user header (credential-less → exposed).
     const res = await fetch(`${MZFI_BASE}/wefeed-h5api-bff/home?page=1`, {
       credentials: "omit",
       headers: mzfiHeaders(),
@@ -111,10 +135,25 @@ async function searchMzfi(
     // exactly, return null: falling back to items[0] plays the WRONG movie
     // (e.g. "The Matrix" → "The Matrix Reloaded", "The Brown Bunny" →
     // "Anatomy of Hell").
-    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+    // Match the wanted title against the search results. Catalog titles
+    // often carry a year suffix ("The Matrix (1999)") or are a longer
+    // variant ("The Matrix Resurrections"), so normalize by stripping a
+    // trailing year, then accept an exact match first and the shortest
+    // prefix match next (preferring the year match when present).
+    const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/(19|20)\d{2}$/, "");
     const wantNorm = norm(title);
-    const best = items.find((item: any) => norm(item.title || "") === wantNorm);
-    if (!best) return null;
+    let best = items.find((item: any) => norm(item.title || "") === wantNorm);
+    if (!best) {
+      const prefixed = items
+        .filter((item: any) => norm(item.title || "").startsWith(wantNorm))
+        .sort((a: any, b: any) => norm(a.title || "").length - norm(b.title || "").length);
+      best = prefixed[0] || null;
+    }
+    if (!best) {
+      mdbg(`search: no match for "${title}" in ${items.length} items: ${items.slice(0, 4).map((i: any) => i.title).join(" | ")}`);
+      return null;
+    }
+    mdbg(`search match: "${best.title}" (id ${best.subjectId}, path ${best.detailPath || ""})`);
     return {
       subjectId: best.subjectId,
       detailPath: best.detailPath || "",
@@ -162,7 +201,7 @@ async function playMzfi(
     const data = await res.json();
     const hasResource = data?.data?.hasResource;
     const streams = data?.data?.streams || [];
-    mdbg(`play: HTTP ${res.status}, hasResource=${hasResource}, streams=${streams.length}, hls=${(data?.data?.hls || []).length}, dash=${(data?.data?.dash || []).length}`);
+    mdbg(`play: HTTP ${res.status}, id=${subjectId}, path=${detailPath}, hasResource=${hasResource}, streams=${streams.length}, hls=${(data?.data?.hls || []).length}, dash=${(data?.data?.dash || []).length}`);
     const sources: Array<{ quality: string; url: string; provider: string; type: string }> = [];
     for (const s of streams) {
       if (s.url) {
@@ -272,6 +311,7 @@ export async function resolveMzfiClient(
   try {
     clearMzfiDebug();
     mdbg(`resolve: "${title}" (${kind})`);
+    mdbg(`x-source: ${mzfiXSource()}`);
     console.log("[MZFI] Resolving:", title, year || "", kind);
     const token = await getMzfiToken();
     if (!token) {

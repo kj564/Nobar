@@ -66,31 +66,12 @@ export async function resolveStream(
     return lk21;
   }
 
-  // ── lk21 didn't have it → try videonode.de (p2p/playcdn HLS) ──
-  // videonode.de resolver: searches lk21.de for the movie → finds videonode.de
-  // iframe URL → resolves p2p flow (POST api.php → GET verify → HLS URL).
-  // The HLS is CORS-open (ACAO: *) → browser plays via hls.js directly.
-  // AD-FREE: no iframe, no ads — plays directly in native <video> player.
-  if (kind === "movie" && title) {
-    try {
-      const params = new URLSearchParams({ title, ...(year ? { year } : {}) });
-      const vnUrl = proxyUrl(`/videonode/resolve?${params}`);
-      const vnRes = await fetch(vnUrl, { signal: AbortSignal.timeout(30000) });
-      if (vnRes.ok) {
-        const vnData = await vnRes.json();
-        if (vnData.sources?.length > 0) {
-          console.log("[NOBAR] videonode.de resolved:", vnData.sources[0].provider);
-          const vidlinkSubs = (data.subtitles || []).filter((s: any) => s?.url);
-          return {
-            ...vnData,
-            subtitles: vidlinkSubs.length > 0 ? vidlinkSubs : vnData.subtitles || [],
-          };
-        }
-      }
-    } catch (e) {
-      console.warn("[NOBAR] videonode.de resolve failed:", e);
-    }
-  }
+  // NOTE (2026-12-06): videonode.de search was REMOVED from the chain.
+  // It discovered videonode IDs by scraping lk21.de, but lk21.de redirects
+  // to tv13.lk21official.cc which serves a Cloudflare challenge to the
+  // Worker — so /videonode/resolve always returns empty. The direct-ID
+  // endpoint /videonode/play still exists for manual use.
+  // Chain is now: vidlink → lk21 → mzfi → vidlink MP4 → embed fallback.
 
   // ── lk21 didn't have it → try mzfi (ad-free, client-side) ──
   // mzfi API: token from /home x-user header, mb_token cookie for /subject/play.

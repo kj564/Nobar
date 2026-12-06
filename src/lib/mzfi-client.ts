@@ -80,9 +80,16 @@ async function searchMzfi(
   }
 }
 
-// Get play URLs via Worker /mzfi-play (Worker sets mb_token cookie).
-// Worker can set Cookie header freely (server-side, no CORS).
-// Worker uses h5-api.aoneroom.com (NOT mzfi.me — 429s CF Worker).
+// Get play URLs — browser-direct FIRST, Worker fallback.
+// (2026-12-06) h5-api.aoneroom.com now 429s Cloudflare Worker IPs too
+// (verified: /mzfi-play with a valid token → "play failed: HTTP 429"),
+// so the Worker can no longer fetch streams. But h5-api is CORS-open with
+// ACAO reflecting the caller's origin + credentials allowed (verified by
+// preflight from nobar-6lc.pages.dev), so the BROWSER can call
+// /subject/play directly: the token cookie from /home (fetched with
+// credentials:"include") is sent automatically, plus the Bearer token.
+// If the direct call yields no streams (e.g. mb_token/Referer enforced),
+// fall back to the Worker /mzfi-play.
 async function playMzfi(
   token: string,
   subjectId: string,
@@ -94,6 +101,41 @@ async function playMzfi(
   | { sources: Array<{ quality: string; url: string; provider: string; type: string }>; subtitles: any[] }
   | null
 > {
+  const seParam = kind === "tv" ? "1" : "0";
+  const epParam = kind === "tv" ? "1" : "0";
+  const playUrl = `${MZFI_BASE}/wefeed-h5api-bff/subject/play?subjectId=${subjectId}&se=${seParam}&ep=${epParam}&detailPath=${detailPath}&streamSignType=1&supportCodecs%5Bh264%5D=1`;
+
+  // 1) Browser-direct call to h5-api.
+  try {
+    const res = await fetch(playUrl, {
+      credentials: "include",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const data = await res.json();
+    const streams = data?.data?.streams || [];
+    const sources: Array<{ quality: string; url: string; provider: string; type: string }> = [];
+    for (const s of streams) {
+      if (s.url) {
+        sources.push({
+          quality: `${s.resolutions || s.id || "auto"}p`,
+          url: s.url, // direct URL — SW injects Referer: mzfi.me
+          provider: "mzfi (bcdnxw)",
+          type: "mp4",
+        });
+      }
+    }
+    if (sources.length > 0) {
+      console.log("[MZFI] Direct play: " + sources.length + " streams");
+      return { sources, subtitles: [] };
+    }
+    console.log("[MZFI] Direct play: no streams, trying Worker fallback");
+  } catch (e) {
+    console.warn("[MZFI] Direct play error, trying Worker fallback:", e);
+  }
+
+  // 2) Worker fallback (/mzfi-play sets mb_token cookie server-side).
+  //    Currently 429s from the Worker, kept as fallback in case the
+  //    rate-limit lifts.
   try {
     const CDN_PROXY_URL = process.env.NEXT_PUBLIC_CDN_PROXY_URL || "";
     const isStatic = CDN_PROXY_URL.length > 0;

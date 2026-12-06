@@ -124,7 +124,10 @@ const MZFI_HEADERS = {
 };
 
 async function getMzfiToken(): Promise<string | null> {
-  const r = await fetch("https://mzfi.me/wefeed-h5api-bff/home?page=1", {
+  // NOTE (2026-12-06): mzfi.me 429s Cloudflare Worker IPs (CF→CF detection,
+  // verified via /test-mzfi: HTTP 429, no token). h5-api.aoneroom.com serves
+  // the same API and does NOT 429 the Worker (same host /mzfi-play uses).
+  const r = await fetch("https://h5-api.aoneroom.com/wefeed-h5api-bff/home?page=1", {
     headers: MZFI_HEADERS,
   });
   // Try set-cookie first
@@ -281,10 +284,10 @@ async function handleRequestInner(req: Request): Promise<Response> {
       return Response.json({ error: "token failed" }, { status: 502, headers: corsHeaders });
     }
     const [trendingRes, recommendRes] = await Promise.all([
-      fetch("https://mzfi.me/wefeed-h5api-bff/subject/trending", {
+      fetch("https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/trending", {
         headers: { ...MZFI_HEADERS, Cookie: `token=${token}` },
       }),
-      fetch("https://mzfi.me/wefeed-h5api-bff/subject/recommend", {
+      fetch("https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/recommend", {
         headers: { ...MZFI_HEADERS, Cookie: `token=${token}` },
       }),
     ]);
@@ -578,10 +581,13 @@ async function handleRequestInner(req: Request): Promise<Response> {
         return Response.json({ sources: [], subtitles: [], error: "mzfi token failed" }, { headers: corsHeaders });
       }
 
-      // Search mzfi for the movie
-      const searchRes = await fetch("https://mzfi.me/wefeed-h5api-bff/subject/search", {
+      // Search mzfi for the movie (via h5-api — mzfi.me 429s the Worker)
+      // mb_token cookie is required (mzfi SPA sets it via JavaScript).
+      const mbTokenValue = encodeURIComponent(JSON.stringify(token));
+      const mbCookie = `mb_token=${mbTokenValue}; mb_guest_token=${mbTokenValue}; token=${token}`;
+      const searchRes = await fetch("https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/search", {
         method: "POST",
-        headers: { ...MZFI_HEADERS, Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        headers: { ...MZFI_HEADERS, Authorization: `Bearer ${token}`, "Content-Type": "application/json", Cookie: mbCookie },
         body: JSON.stringify({ keyword: title, page: 1, perPage: 20 }),
       });
       const searchData = await searchRes.json();
@@ -616,9 +622,9 @@ async function handleRequestInner(req: Request): Promise<Response> {
       // Call /subject/play
       const seParam = kind === "tv" ? "1" : "0";
       const epParam = kind === "tv" ? "1" : "0";
-      const playUrl = `https://mzfi.me/wefeed-h5api-bff/subject/play?subjectId=${target.subjectId}&se=${seParam}&ep=${epParam}&detailPath=${target.detailPath}&streamSignType=1&supportCodecs%5Bh264%5D=1`;
+      const playUrl = `https://h5-api.aoneroom.com/wefeed-h5api-bff/subject/play?subjectId=${target.subjectId}&se=${seParam}&ep=${epParam}&detailPath=${target.detailPath}&streamSignType=1&supportCodecs%5Bh264%5D=1`;
       const playRes = await fetch(playUrl, {
-        headers: { ...MZFI_HEADERS, Authorization: `Bearer ${token}`, Referer: `https://mzfi.me/spa/videoPlayPage/movies/${target.detailPath}?id=${target.subjectId}` },
+        headers: { ...MZFI_HEADERS, Authorization: `Bearer ${token}`, Cookie: mbCookie, Referer: `https://mzfi.me/spa/videoPlayPage/movies/${target.detailPath}?id=${target.subjectId}` },
       });
       const playData = await playRes.json();
       const data = playData?.data;
@@ -631,12 +637,13 @@ async function handleRequestInner(req: Request): Promise<Response> {
 
       for (const s of streams) {
         if (s.url) {
-          // Wrap through /mp4 proxy (Worker adds Referer for bcdnxw)
-          const proxyUrl = `/mp4?url=${encodeURIComponent(s.url)}`;
-          const fullProxyUrl = isStaticMode ? `${CDN_PROXY_URL}${proxyUrl}` : `${proxyUrl}&XTransformPort=${CDN_PROXY_PORT}`;
+          // Direct URL — the Service Worker injects Referer: mzfi.me.
+          // (Was: broken /mp4 proxy construction using undefined
+          // isStaticMode/CDN_PROXY_URL — that ReferenceError made this
+          // endpoint always return empty.)
           sources.push({
             quality: `${s.id || "auto"}p`,
-            url: fullProxyUrl,
+            url: s.url,
             provider: "mzfi.me",
             type: "mp4",
           });
@@ -655,8 +662,10 @@ async function handleRequestInner(req: Request): Promise<Response> {
   }
 
   if (path === "/test-mzfi") {
+    // Diagnostic: can the Worker mint a guest token? (h5-api, same host
+    // getMzfiToken uses — mzfi.me 429s Worker IPs, verified 2026-12-06.)
     try {
-      const r = await fetch("https://mzfi.me/wefeed-h5api-bff/home?page=1", {
+      const r = await fetch("https://h5-api.aoneroom.com/wefeed-h5api-bff/home?page=1", {
         headers: MZFI_HEADERS,
       });
       const text = await r.text();
@@ -944,20 +953,19 @@ const LK21_HEADERS = {
 
 async function lk21FetchText(targetUrl: string, referer?: string): Promise<string> {
   // Retry with backoff — lk21 rate-limits the CF Worker IP (403 after ~4
-  // rapid requests). Wait 3s on 403 and retry. This helps when multiple
-  // users request different movies simultaneously (the cache absorbs
-  // repeats, but the FIRST fetch of each movie still hits lk21).
-  for (let attempt = 0; attempt < 3; attempt++) {
+  // rapid requests). ONE retry (3s) only: the caller has an overall time
+  // budget, and a hard-limited IP won't recover by retrying more.
+  // (2026-12-06: unbounded retries made /lk21/resolve hang 22–35s+.)
+  for (let attempt = 0; attempt < 2; attempt++) {
     const res = await fetch(targetUrl, {
       headers: referer
         ? { ...LK21_HEADERS, Referer: referer }
         : LK21_HEADERS,
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(10000),
     });
     if (res.ok) return res.text();
-    if (res.status === 403 && attempt < 2) {
-      // Rate-limited — wait 3s (or 6s on second retry) and try again.
-      await new Promise((r) => setTimeout(r, 3000 * (attempt + 1)));
+    if (res.status === 403 && attempt < 1) {
+      await new Promise((r) => setTimeout(r, 3000));
       continue;
     }
     throw new Error(`HTTP ${res.status} for ${targetUrl}`);
@@ -1090,19 +1098,25 @@ async function lk21Resolve(
   sources: Array<{ quality: string; url: string; provider: string; type: string }>;
   subtitles: Array<{ language: string; url: string }>;
 }> {
-  // 1. Search lk21 by title. Try multiple query variants to maximize hit rate:
+  // ── Overall time budget (2026-12-06): without one, a rate-limited or
+  // slow lk21 made /lk21/resolve hang 22–35s+ and return empty anyway,
+  // while the browser had already given up (client timeout 20s). Fail
+  // fast so the client moves on to mzfi / MP4 / embed instead of waiting.
+  const deadline = Date.now() + 12000;
+  const pastDeadline = () => Date.now() > deadline;
+
+  // 1. Search lk21 by title. Try at most 2 query variants:
   //    - Original title (e.g., "The Dark Knight")
   //    - Without "The" prefix (e.g., "Dark Knight" — lk21 often drops articles)
-  //    - With year appended (e.g., "Joker 2019" — helps disambiguate)
+  // Year-appended variants were dropped: the year is already used in
+  // scoring below, and each extra variant costs a fetch against lk21's
+  // per-IP rate limit.
   const variants = [title];
   if (/^the\s+/i.test(title)) variants.push(title.replace(/^the\s+/i, ""));
-  if (year) variants.push(`${title} ${year}`);
-  if (year && /^the\s+/i.test(title)) {
-    variants.push(`${title.replace(/^the\s+/i, "")} ${year}`);
-  }
 
   let results: Array<{ slug: string; title: string; url: string }> = [];
   for (const q of variants) {
+    if (pastDeadline()) break;
     try {
       const r = await lk21Search(q);
       if (r.length > 0) {
@@ -1119,7 +1133,7 @@ async function lk21Resolve(
   //   "Top Gun: Maverick" → /top-gun-maverick/
   //   "Oppenheimer" → /oppenheimer/
   // We construct the slug from the title + year, then HEAD-check the URL.
-  if (results.length === 0) {
+  if (results.length === 0 && !pastDeadline()) {
     const slugGuess = title
       .toLowerCase()
       .replace(/[''`]/g, "")
@@ -1131,13 +1145,14 @@ async function lk21Resolve(
     // Try with and without year suffix
     const guesses = year ? [slugGuess, `${slugGuess}-${year}`] : [slugGuess];
     for (const slug of guesses) {
+      if (pastDeadline()) break;
       const directUrl = `${LK21_BASE}/${slug}/`;
       try {
-        // HEAD request — if 200, the movie exists at this URL.
+        // GET request (5s budget) — if 200, the movie exists at this URL.
         const checkRes = await fetch(directUrl, {
           method: "GET",
           headers: LK21_HEADERS,
-          signal: AbortSignal.timeout(8000),
+          signal: AbortSignal.timeout(5000),
         });
         if (checkRes.ok) {
           // Verify it's actually a movie page (has putarin/puterin embed).
@@ -1185,12 +1200,18 @@ async function lk21Resolve(
   }
 
   // 3. Fetch the movie detail page → extract putarin embed code + domain.
+  if (pastDeadline()) {
+    return { sources: [], subtitles: [] };
+  }
   const putarin = await lk21ExtractPutarinCode(best.url);
   if (!putarin) {
     return { sources: [], subtitles: [] };
   }
 
   // 4. Fetch the putarin embed page → extract __PX blob.
+  if (pastDeadline()) {
+    return { sources: [], subtitles: [] };
+  }
   const px = await lk21ExtractPXBlob(putarin.code, putarin.base);
 
   // 5. Decrypt the PLAYER config → get the HLS file URL.

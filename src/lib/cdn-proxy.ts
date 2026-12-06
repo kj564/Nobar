@@ -17,7 +17,68 @@ async function getMzfiClient() {
   return resolveMzfiClient;
 }
 
+// Subtitle fallback: when the resolved subtitles lack Indonesian/English,
+// ask the Worker for OpenSubtitles tracks (cached at the edge; [] when no
+// API key is configured). Merged + de-duplicated by language. Returns the
+// input unchanged when both languages are already present (no fetch).
+async function ensureSubtitles(
+  subs: Array<{ language: string; url: string }>,
+  tmdbId: number,
+  kind: "movie" | "tv",
+  season: number,
+  episode: number
+): Promise<Array<{ language: string; url: string }>> {
+  const hasId = subs.some((s) => /indones|bahasa|^id$/i.test(s.language || ""));
+  const hasEn = subs.some((s) => /english|^en$/i.test(s.language || ""));
+  if (hasId && hasEn) return subs;
+  try {
+    const params = new URLSearchParams({ tmdbId: String(tmdbId), type: kind, season: String(season), episode: String(episode) });
+    const res = await fetch(proxyUrl(`/subtitles?${params}`), { signal: AbortSignal.timeout(10000) });
+    if (!res.ok) return subs;
+    const data = await res.json();
+    const extra: Array<{ language: string; url: string }> = data.subtitles || [];
+    if (extra.length === 0) return subs;
+    const seen = new Set(subs.map((s) => (s.language || "").toLowerCase()));
+    const merged = [...subs];
+    for (const s of extra) {
+      const key = (s.language || "").toLowerCase();
+      if (s.url && !seen.has(key)) {
+        seen.add(key);
+        merged.push(s);
+      }
+    }
+    if (merged.length > subs.length) {
+      console.log(`[NOBAR] Subtitle fallback added ${merged.length - subs.length} track(s) from OpenSubtitles`);
+    }
+    return merged;
+  } catch (e) {
+    console.warn("[NOBAR] Subtitle fallback failed:", e);
+    return subs;
+  }
+}
+
 export async function resolveStream(
+  tmdbId: number,
+  kind: "movie" | "tv" = "movie",
+  season: number = 1,
+  episode: number = 1,
+  title?: string,
+  year?: string
+): Promise<{
+  sources: Array<{ quality: string; url: string; provider: string; type: string; auth?: any }>;
+  subtitles: Array<{ language: string; url: string }>;
+  embedUrl?: string | null;
+}> {
+  const result = await resolveStreamInner(tmdbId, kind, season, episode, title, year);
+  // No video → subtitles are useless; skip the fallback fetch.
+  if (!result.sources?.length) return result;
+  return {
+    ...result,
+    subtitles: await ensureSubtitles(result.subtitles || [], tmdbId, kind, season, episode),
+  };
+}
+
+async function resolveStreamInner(
   tmdbId: number,
   kind: "movie" | "tv" = "movie",
   season: number = 1,

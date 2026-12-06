@@ -161,9 +161,78 @@ try {
 
 const PORT = 3003;
 
-export async function handleRequest(req: Request): Promise<Response> {
+// ─── OpenSubtitles fallback ──────────────────────────────────────────
+// Supplies Indonesian + English subtitles when vidlink's captions lack
+// them (e.g. The Substance has only Hindi). Secrets via `wrangler secret
+// put` (never in repo): OPENSUBTITLES_API_KEY, OPENSUBTITLES_USERNAME,
+// OPENSUBTITLES_PASSWORD. Download needs login (API key alone only
+// searches). Free tier is thin (5 downloads/day) — every downloaded file
+// is cached at the CF edge for 24h, so each title costs at most
+// 1 download/day. Without secrets configured, /subtitles returns [] and
+// the client is unaffected.
+const OS_API = "https://api.opensubtitles.com/api/v1";
+let osToken: string | null = null;
+let osTokenExp = 0;
+
+function osSecret(name: string, env?: any): string {
+  return (env && env[name]) || (globalThis as any).process?.env?.[name] || "";
+}
+
+function srtToVtt(text: string): string {
+  if (text.startsWith("WEBVTT")) return text;
+  return "WEBVTT\n\n" + text.replace(/(\d{2}:\d{2}:\d{2}),(\d{3})/g, "$1.$2");
+}
+
+async function osLogin(env?: any): Promise<string | null> {
+  const now = Date.now();
+  if (osToken && now < osTokenExp) return osToken;
+  const username = osSecret("OPENSUBTITLES_USERNAME", env);
+  const password = osSecret("OPENSUBTITLES_PASSWORD", env);
+  const apiKey = osSecret("OPENSUBTITLES_API_KEY", env);
+  if (!username || !password || !apiKey) return null;
   try {
-    return await handleRequestInner(req);
+    const res = await fetch(`${OS_API}/login`, {
+      method: "POST",
+      headers: { "Api-Key": apiKey, "Content-Type": "application/json", "User-Agent": "Nobar" },
+      body: JSON.stringify({ username, password }),
+      signal: AbortSignal.timeout(10000),
+    });
+    if (!res.ok) return null;
+    const data: any = await res.json();
+    osToken = data.token || null;
+    osTokenExp = now + 23 * 3600 * 1000; // token valid 24h; refresh an hour early
+    return osToken;
+  } catch {
+    return null;
+  }
+}
+
+// Download one OpenSubtitles file by file_id → VTT text (or null).
+async function osDownloadVtt(fileId: number, env?: any): Promise<string | null> {
+  const apiKey = osSecret("OPENSUBTITLES_API_KEY", env);
+  const token = await osLogin(env);
+  if (!apiKey || !token) return null;
+  try {
+    const dlRes = await fetch(`${OS_API}/download`, {
+      method: "POST",
+      headers: { "Api-Key": apiKey, Authorization: `Bearer ${token}`, "Content-Type": "application/json", "User-Agent": "Nobar" },
+      body: JSON.stringify({ file_id: fileId }),
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!dlRes.ok) return null;
+    const dlData: any = await dlRes.json();
+    if (!dlData.link) return null;
+    const fileRes = await fetch(dlData.link, { signal: AbortSignal.timeout(15000) });
+    if (!fileRes.ok) return null;
+    return srtToVtt(await fileRes.text());
+  } catch {
+    return null;
+  }
+}
+
+export async function handleRequest(req: Request, env?: any): Promise<Response> {
+  try {
+    return await handleRequestInner(req, env);
   } catch (e: any) {
     return new Response(JSON.stringify({ error: e.message, stack: e.stack?.slice(0, 500) }), {
       status: 500,
@@ -172,7 +241,7 @@ export async function handleRequest(req: Request): Promise<Response> {
   }
 }
 
-async function handleRequestInner(req: Request): Promise<Response> {
+async function handleRequestInner(req: Request, env?: any): Promise<Response> {
   const url = new URL(req.url);
   const path = url.pathname;
   const corsHeaders = {
@@ -376,6 +445,109 @@ async function handleRequestInner(req: Request): Promise<Response> {
     } catch (e: any) {
       return Response.json({ error: "Subtitle proxy failed: " + e.message }, { status: 502, headers: corsHeaders });
     }
+  }
+
+  // ─── OpenSubtitles fallback ────────────────────────────────────────
+  // GET /subtitles?tmdbId=933260&type=movie&season=1&episode=1
+  // Returns [{language, url}] for Indonesian + English subtitles from
+  // OpenSubtitles (best file per language by download count). The VTT for
+  // each file is downloaded once, cached at the edge 24h, and served from
+  // /subtitles/vtt?file_id=... (stable URL — the signed download link
+  // expires). Without secrets configured, returns {subtitles: []}.
+  if (path === "/subtitles" || path === "/subtitles/") {
+    const tmdbId = url.searchParams.get("tmdbId");
+    const type = url.searchParams.get("type") || "movie";
+    const season = url.searchParams.get("season") || "1";
+    const episode = url.searchParams.get("episode") || "1";
+    const apiKey = osSecret("OPENSUBTITLES_API_KEY", env);
+    if (!tmdbId || !apiKey) {
+      return Response.json({ subtitles: [] }, { headers: corsHeaders });
+    }
+
+    const cache = (caches as any).default;
+    const listReq = new Request(`https://nobar-cdn-proxy.internal/os-list:${type}:${tmdbId}:${season}:${episode}`);
+    const listCached = await cache.match(listReq);
+    if (listCached) {
+      return new Response(listCached.body, { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+
+    try {
+      const q = new URLSearchParams({ tmdb_id: tmdbId, languages: "id,en", order_by: "download_count", order_direction: "desc" });
+      if (type === "tv") {
+        q.set("type", "episode");
+        q.set("season_number", season);
+        q.set("episode_number", episode);
+      } else {
+        q.set("type", "movie");
+      }
+      const searchRes = await fetch(`${OS_API}/subtitles?${q}`, {
+        headers: { "Api-Key": apiKey, "User-Agent": "Nobar" },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!searchRes.ok) {
+        return Response.json({ subtitles: [] }, { headers: corsHeaders });
+      }
+      const searchData: any = await searchRes.json();
+      const results: any[] = searchData.data || [];
+
+      // Best file per language (results are ordered by download_count desc).
+      const bestByLang = new Map<string, number>();
+      for (const r of results) {
+        const lang = String(r.attributes?.language || "").toLowerCase();
+        if ((lang === "id" || lang === "en") && !bestByLang.has(lang)) {
+          const file = (r.attributes?.files || [])[0];
+          if (file?.file_id) bestByLang.set(lang, file.file_id);
+        }
+      }
+      if (bestByLang.size === 0) {
+        return Response.json({ subtitles: [] }, { headers: corsHeaders });
+      }
+
+      const subtitles: Array<{ language: string; url: string }> = [];
+      for (const [lang, fileId] of bestByLang) {
+        const label = lang === "id" ? "Bahasa Indonesia" : "English";
+        const vttReq = new Request(`https://nobar-cdn-proxy.internal/os-vtt:${fileId}`);
+        const vttCached = await cache.match(vttReq);
+        if (!vttCached) {
+          const vtt = await osDownloadVtt(fileId, env);
+          if (!vtt) continue;
+          const vttHeaders = new Headers(corsHeaders);
+          vttHeaders.set("Content-Type", "text/vtt; charset=utf-8");
+          vttHeaders.set("Cache-Control", "public, max-age=86400");
+          await cache.put(vttReq, new Response(vtt, { headers: vttHeaders })).catch(() => {});
+        }
+        subtitles.push({ language: label, url: `${url.origin}/subtitles/vtt?file_id=${fileId}` });
+      }
+
+      const out = Response.json({ subtitles }, { headers: corsHeaders });
+      await cache.put(listReq, out.clone()).catch(() => {});
+      return out;
+    } catch {
+      return Response.json({ subtitles: [] }, { headers: corsHeaders });
+    }
+  }
+
+  // GET /subtitles/vtt?file_id={id} — serve cached VTT (re-download on miss).
+  if (path === "/subtitles/vtt") {
+    const fileId = url.searchParams.get("file_id");
+    if (!fileId) {
+      return Response.json({ error: "file_id required" }, { status: 400, headers: corsHeaders });
+    }
+    const cache = (caches as any).default;
+    const vttReq = new Request(`https://nobar-cdn-proxy.internal/os-vtt:${fileId}`);
+    const cached = await cache.match(vttReq);
+    const vttHeaders = new Headers(corsHeaders);
+    vttHeaders.set("Content-Type", "text/vtt; charset=utf-8");
+    vttHeaders.set("Cache-Control", "public, max-age=86400");
+    if (cached) {
+      return new Response(cached.body, { status: 200, headers: vttHeaders });
+    }
+    const vtt = await osDownloadVtt(Number(fileId), env);
+    if (!vtt) {
+      return Response.json({ error: "subtitles unavailable" }, { status: 502, headers: corsHeaders });
+    }
+    await cache.put(vttReq, new Response(vtt, { headers: vttHeaders })).catch(() => {});
+    return new Response(vtt, { status: 200, headers: vttHeaders });
   }
 
   // ─── MP4 proxy via raw TCP socket (bypasses CF header injection) ─────

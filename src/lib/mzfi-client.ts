@@ -62,14 +62,14 @@ async function searchMzfi(
     const items = data?.data?.items || [];
     if (items.length === 0) return null;
 
-    // Match by normalized title
+    // Match by normalized title — EXACT match only. If nothing matches
+    // exactly, return null: falling back to items[0] plays the WRONG movie
+    // (e.g. "The Matrix" → "The Matrix Reloaded", "The Brown Bunny" →
+    // "Anatomy of Hell").
     const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
     const wantNorm = norm(title);
-    let best = items[0];
-    for (const item of items) {
-      const itemNorm = norm(item.title || "");
-      if (itemNorm === wantNorm) { best = item; break; }
-    }
+    const best = items.find((item: any) => norm(item.title || "") === wantNorm);
+    if (!best) return null;
     return {
       subjectId: best.subjectId,
       detailPath: best.detailPath || "",

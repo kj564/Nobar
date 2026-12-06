@@ -1,5 +1,6 @@
 import { handleRequest } from "./index";
 
 export default {
-  fetch: handleRequest,
+  // env carries Worker secrets (wrangler secret put), e.g. OPENSUBTITLES_*.
+  fetch: (req: Request, env: any) => handleRequest(req, env),
 };

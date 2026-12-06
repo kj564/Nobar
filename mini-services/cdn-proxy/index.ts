@@ -34,10 +34,18 @@ const SUBDL_DL = "https://dl.subdl.com";
 // archives (SubDL serves packs as .zip). The API key is attached
 // server-side for dl.subdl.com URLs (authenticated download = account
 // quota, not the anonymous 300/day/IP limit).
+// Strip any api_key embedded in a URL (SubDL returns authenticated download
+// links with the key attached). The key must NEVER reach the client: the
+// Worker re-attaches it server-side from the secret on every download.
+function stripApiKey(u: string): string {
+  return u.replace(/([?&])api_key=[^&]*/g, "$1").replace(/[?&]$/, "").replace("?&", "?");
+}
+
 async function fetchSubtitleVttText(rawUrl: string, apiKey?: string): Promise<string | null> {
   try {
-    let u = rawUrl.startsWith("http") ? rawUrl : SUBDL_DL + rawUrl;
-    if (apiKey && u.includes("dl.subdl.com") && !u.includes("api_key=")) {
+    const clean = stripApiKey(rawUrl);
+    let u = clean.startsWith("http") ? clean : SUBDL_DL + clean;
+    if (apiKey && u.includes("dl.subdl.com")) {
       u += (u.includes("?") ? "&" : "?") + "api_key=" + encodeURIComponent(apiKey);
     }
     const res = await fetch(u, { signal: AbortSignal.timeout(15000) });
@@ -88,10 +96,10 @@ async function subdlSearch(tmdbId: string, type: string, season: string, episode
     for (const s of subs) {
       const candidates: Array<{ lang: string; url: string; season?: number; episode?: number }> = [];
       for (const f of s.unpack_files || []) {
-        candidates.push({ lang: String(f.language || "").toLowerCase(), url: f.url, season: f.season, episode: f.episode });
+        candidates.push({ lang: String(f.language || "").toLowerCase(), url: stripApiKey(f.url), season: f.season, episode: f.episode });
       }
       if (candidates.length === 0 && s.url) {
-        candidates.push({ lang: String(s.language || "").toLowerCase(), url: s.url });
+        candidates.push({ lang: String(s.language || "").toLowerCase(), url: stripApiKey(s.url) });
       }
       for (const c of candidates) {
         const lang = c.lang === "id" || c.lang === "indonesian" ? "id" : c.lang === "en" || c.lang === "english" ? "en" : "";
@@ -556,7 +564,7 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
     }
 
     const cache = (caches as any).default;
-    const listReq = new Request(`https://nobar-cdn-proxy.internal/sub-list:${type}:${tmdbId}:${season}:${episode}`);
+    const listReq = new Request(`https://nobar-cdn-proxy.internal/sub-list2:${type}:${tmdbId}:${season}:${episode}`);
     const listCached = await cache.match(listReq);
     if (listCached) {
       return new Response(listCached.body, { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } });

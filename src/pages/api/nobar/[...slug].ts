@@ -1,8 +1,8 @@
 // Vercel resolver entry (Pages API route — omitted from static export,
 // served as a Function on Vercel with non-CF egress via AWS sin1).
-// Resolver-only: /mp4 is disabled in the handler so video bytes never flow
-// through Vercel (Fast Origin Transfer guard). Playback is raw from the
-// browser + Service Worker Referer.
+// /mp4 proxy enabled (owner decision 2026-12-18): bcdnxw Referer gate
+// makes raw browser playback impossible; CF/Gcore egress blocked.
+// Quota guards: hakunaymatata hosts only, kill switch env, rate limit.
 import type { NextApiRequest, NextApiResponse } from "next";
 import { handle } from "../../../lib/nobar-handler";
 
@@ -11,7 +11,7 @@ export const config = { api: { bodyParser: false }, maxDuration: 60 };
 // Simple per-instance rate limit: 60 req/min/IP (abuse brake, not quota).
 const hits = new Map<string, { n: number; reset: number }>();
 
-function rateLimited(ip: string): boolean {
+function rateLimited(ip: string, limit = 60): boolean {
   const now = Date.now();
   const cur = hits.get(ip);
   if (!cur || cur.reset < now) {
@@ -19,7 +19,7 @@ function rateLimited(ip: string): boolean {
     return false;
   }
   cur.n += 1;
-  return cur.n > 60;
+  return cur.n > limit;
 }
 
 function cacheControlFor(path: string): string | null {
@@ -48,7 +48,8 @@ export default async function handler(
       ?.trim() ||
     req.socket.remoteAddress ||
     "unknown";
-  if (rateLimited(ip)) {
+  const isMp4 = (req.url || "").includes("/mp4");
+  if (rateLimited(ip, isMp4 ? 600 : 60)) {
     res.status(429).json({ error: "rate limited" });
     return;
   }
@@ -71,6 +72,10 @@ export default async function handler(
   out.headers.forEach((v, k) => res.setHeader(k, v));
   const cc = out.ok ? cacheControlFor(path) : null;
   if (cc) res.setHeader("Cache-Control", cc);
-  const body = Buffer.from(await out.arrayBuffer());
-  res.end(body);
+  if (out.body) {
+    const { Readable } = await import("stream");
+    Readable.fromWeb(out.body as any).pipe(res);
+  } else {
+    res.end();
+  }
 }

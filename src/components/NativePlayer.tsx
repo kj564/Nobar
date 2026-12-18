@@ -366,6 +366,7 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
         //   3. Returns with Content-Type: text/vtt + CORS headers
         // This makes subtitles render correctly in the native <video> player.
         const normalizeSub = (s: Subtitle): Subtitle => {
+          if (s.url.includes("/subtitle")) return s; // already proxied VTT (resolver)
           if (s.url.includes("cacdn.hakunaymatata.com") || s.url.endsWith(".srt") || s.url.includes(".srt?")) {
             // Route through /subtitle proxy for SRT→VTT conversion.
             return { ...s, url: proxySubtitleUrl(s.url) };

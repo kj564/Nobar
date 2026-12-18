@@ -77,10 +77,12 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          # Project MUST be nobar-6lc. "nobar" is a third-party Pages project
-          # (nobar.pages.dev is someone else's site) — deploys were failing
-          # with 403 because of the wrong --project-name.
-          command: pages deploy out --project-name=nobar-6lc
+          # Project name is "nobar" — owned by this account. Verified via API:
+          # GET /pages/projects lists it with subdomain nobar-6lc.pages.dev
+          # (CF appended the -6lc suffix at creation; nobar.pages.dev was
+          # already taken). The earlier 403/auth errors came from a
+          # Workers-only API token lacking Pages Edit — not the project name.
+          command: pages deploy out --project-name=nobar
 
       - name: Print deployment URL
         run: |

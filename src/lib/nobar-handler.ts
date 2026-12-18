@@ -203,7 +203,9 @@ async function lk21DecryptPlayer(
 async function lk21Resolve(
   title: string,
   year?: string,
-  _kind: "movie" | "tv" = "movie" // parity with Worker interface (cache key includes kind)
+  kind: "movie" | "tv" = "movie",
+  season = 1,
+  episode = 1
 ): Promise<{
   sources: Array<{ quality: string; url: string; provider: string; type: string }>;
   subtitles: Array<{ language: string; url: string }>;
@@ -282,9 +284,28 @@ async function lk21Resolve(
       best = r;
     }
   }
-  if (!best || bestScore < 60) return { sources: [], subtitles: [] };
+  if (kind !== "tv" && (!best || bestScore < 60)) return { sources: [], subtitles: [] };
 
-  const putarin = await lk21ExtractPutarinCode(best.url);
+  // TV: episode pages are deterministic — /nonton/{slug}-s{S}e{E}/
+  // (verified live 2026-12-18, same putarin/puterin pipeline as movies).
+  // TV: search ranking can pick a wrong series ("Breaking Bad" →
+  // "raygun-breaking-badly"), so probe episode URLs from the plain title
+  // slug first, then every search candidate, until one has an embed.
+  let putarin: { code: string; base: string } | null = null;
+  if (kind === "tv") {
+    const titleSlug = title.toLowerCase().replace(/[''`]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+    const bases = [titleSlug, ...results.map((r) => r.slug.replace(/-s\d+e\d+$/i, ""))];
+    for (const b of [...new Set(bases)]) {
+      if (pastDeadline()) break;
+      try {
+        putarin = await lk21ExtractPutarinCode(`${LK21_BASE}/nonton/${b}-s${season}e${episode}/`);
+        if (putarin) break;
+      } catch { /* 404 → next candidate */ }
+    }
+    if (!putarin) return { sources: [], subtitles: [] };
+  } else {
+    putarin = await lk21ExtractPutarinCode(best.url);
+  }
   if (!putarin) return { sources: [], subtitles: [] };
 
   const px = await lk21ExtractPXBlob(putarin.code, putarin.base);
@@ -375,8 +396,24 @@ async function handleMp4(req: Request): Promise<Response> {
 //   5. GET /wefeed-h5api-bff/subject/caption?format=MP4&id={streamId}
 //      → {captions:[{lanName,url}]} → SRT→VTT via /subtitle proxy.
 
-const MZFI_BASE = "https://mzfi.me";
-const MZFI_ORIGIN = "https://mzfi.me";
+// mzfi.me is only a static player domain; the real BFF is aoneroom
+// (Alibaba Cloud, not behind enacdn — avoids the CF-IP 429 entirely).
+const MZFI_API = "https://h5-api.aoneroom.com";
+let mzfiPlayerOrigin = "https://mzfi.me";
+let mzfiPlayerOriginAt = 0;
+async function mzfiOrigin(): Promise<string> {
+  if (Date.now() - mzfiPlayerOriginAt < 5 * 60 * 1000) return mzfiPlayerOrigin;
+  mzfiPlayerOriginAt = Date.now();
+  try {
+    const res = await fetch(`${MZFI_API}/wefeed-h5api-bff/media-player/get-domain`, {
+      headers: MZFI_HEADERS, signal: AbortSignal.timeout(8000),
+    });
+    const env: any = await res.json().catch(() => null);
+    const d = String(env?.data || "").replace(/\/$/, "");
+    if (/^https:\/\/[a-z0-9.-]+$/i.test(d)) mzfiPlayerOrigin = d;
+  } catch { /* keep last known */ }
+  return mzfiPlayerOrigin;
+}
 
 const MZFI_HEADERS = {
   "User-Agent": BROWSER_UA,
@@ -391,12 +428,13 @@ const MZFI_HEADERS = {
 // mzfi.me returns ACAO:* — plain server-side fetch works, authenticated
 // with the Bearer token alone.
 function mzfiReferer(detailPath: string, subjectId: string): string {
-  return `${MZFI_BASE}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}`;
+  return `${mzfiPlayerOrigin}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}`;
 }
 
 async function mzfiGetToken(): Promise<string | null> {
-  const res = await fetch(`${MZFI_BASE}/wefeed-h5api-bff/home?page=1`, {
-    headers: MZFI_HEADERS,
+  const origin = await mzfiOrigin();
+  const res = await fetch(`${MZFI_API}/wefeed-h5api-bff/home?page=1`, {
+    headers: { ...MZFI_HEADERS, Origin: origin, Referer: `${origin}/` },
     signal: AbortSignal.timeout(10000),
   });
   if (!res.ok) return null;
@@ -498,11 +536,11 @@ async function mzfiNegotiate(): Promise<MzfiSession> {
     const kp = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
     const clientPub = mzB64urlEncode(new Uint8Array(await crypto.subtle.exportKey("raw", kp.publicKey)));
 
-    const res = await fetch(`${MZFI_BASE}/wefeed-h5api-bff/play/crypto/session`, {
+    const res = await fetch(`${MZFI_API}/wefeed-h5api-bff/play/crypto/session`, {
       method: "POST",
       // Server derives the crypto "site" from Origin/Referer — both must be
       // mzfi.me (SITE_MISMATCH otherwise). Only possible server-side.
-      headers: { ...MZFI_HEADERS, "Content-Type": "application/json", Referer: `${MZFI_ORIGIN}/`, Origin: MZFI_ORIGIN },
+      headers: { ...MZFI_HEADERS, "Content-Type": "application/json", Referer: `${mzfiPlayerOrigin}/`, Origin: mzfiPlayerOrigin },
       body: JSON.stringify({ v: 1, client_public_key: clientPub }),
       signal: AbortSignal.timeout(10000),
     });
@@ -512,7 +550,7 @@ async function mzfiNegotiate(): Promise<MzfiSession> {
     }
     if (env.mode === "plaintext") {
       mzfiSession = {
-        mode: "plaintext", kid: "", site: MZFI_ORIGIN.replace("https://", ""),
+        mode: "plaintext", kid: "", site: mzfiPlayerOrigin.replace("https://", ""),
         expiresAt: Number.MAX_SAFE_INTEGER, serverTimeOffsetMs: 0,
         aesKey: null, hmacKey: null,
       };
@@ -564,19 +602,37 @@ async function mzfiPlay(
     ...MZFI_HEADERS,
     Authorization: `Bearer ${token}`,
     Referer: referer,
-    Origin: MZFI_ORIGIN,
+    Origin: mzfiPlayerOrigin,
   };
 
-  // ── v1: the old endpoint (no crypto). Cheap; works in some regions.
-  const v1Url =
-    `${MZFI_BASE}/wefeed-h5api-bff/subject/play?subjectId=${subjectId}&se=${encodeURIComponent(se)}&ep=${encodeURIComponent(ep)}` +
-    `&detailPath=${encodeURIComponent(detailPath)}&streamSignType=1&supportCodecs%5Bhevc%5D=0&supportCodecs%5Bh264%5D=1`;
-  try {
-    const res = await fetch(v1Url, { headers: baseHeaders, signal: AbortSignal.timeout(10000) });
+  // ── v1: plain endpoint. Two codec combos (verified 2026-12-18):
+  //    hevc=1&streamSignType=0 → 360/480/2160 HEVC (4K!)
+  //    hevc=0&streamSignType=1 → 1080 H.264 + DASH
+  //    Merge both so the player offers 2160 HEVC *and* 1080 H.264.
+  const v1Combo = async (sst: string, hevc: string) => {
+    const u =
+      `${MZFI_API}/wefeed-h5api-bff/subject/play?subjectId=${subjectId}&se=${encodeURIComponent(se)}&ep=${encodeURIComponent(ep)}` +
+      `&detailPath=${encodeURIComponent(detailPath)}&streamSignType=${sst}&supportCodecs%5Bhevc%5D=${hevc}&supportCodecs%5Bh264%5D=1`;
+    const res = await fetch(u, { headers: baseHeaders, signal: AbortSignal.timeout(10000) });
     const env: any = await res.json().catch(() => null);
     const d = env?.data;
-    if (d && env.code === 0 && d.hasResource === true && ((d.streams || []).length > 0 || (d.hls || []).length > 0)) {
-      return { data: d, via: "v1" };
+    return d && env.code === 0 && d.hasResource === true && ((d.streams || []).length > 0 || (d.hls || []).length > 0) ? d : null;
+  };
+  try {
+    const [hevcData, h264Data] = await Promise.all([
+      v1Combo("0", "1").catch(() => null),
+      v1Combo("1", "0").catch(() => null),
+    ]);
+    const primary = h264Data || hevcData;
+    if (primary) {
+      const seen = new Set<string>();
+      const streams = [...(hevcData?.streams || []), ...(h264Data?.streams || [])].filter((x: any) => {
+        const k = `${x.resolutions}|${x.codecName || ""}|${x.url}`;
+        if (!x.url || seen.has(k)) return false;
+        seen.add(k);
+        return true;
+      });
+      return { data: { ...primary, streams }, via: hevcData && h264Data ? "v1+4k" : "v1" };
     }
   } catch {
     // fall through to v2
@@ -589,11 +645,11 @@ async function mzfiPlay(
     se: String(se ?? "0"),
     ep: String(ep ?? "0"),
     detailPath,
-    streamSignType: "1",
-    "supportCodecs[hevc]": "0",
+    streamSignType: "0",
+    "supportCodecs[hevc]": "1",
     "supportCodecs[h264]": "1",
   });
-  const playUrl = `${MZFI_BASE}/wefeed-h5api-bff/subject/play/v2?${qs.toString()}`;
+  const playUrl = `${MZFI_API}/wefeed-h5api-bff/subject/play/v2?${qs.toString()}`;
   const headers: Record<string, string> = { ...baseHeaders };
 
   if (session.mode !== "plaintext" && session.hmacKey) {
@@ -641,7 +697,7 @@ async function mzfiCaptions(
   streamId: string
 ): Promise<Array<{ lanName: string; url: string }>> {
   const url =
-    `${MZFI_BASE}/wefeed-h5api-bff/subject/caption?format=MP4&id=${encodeURIComponent(streamId)}` +
+    `${MZFI_API}/wefeed-h5api-bff/subject/caption?format=MP4&id=${encodeURIComponent(streamId)}` +
     `&subjectId=${encodeURIComponent(subjectId)}&detailPath=${encodeURIComponent(detailPath)}`;
   try {
     const res = await fetch(url, {
@@ -649,7 +705,7 @@ async function mzfiCaptions(
         ...MZFI_HEADERS,
         Authorization: `Bearer ${token}`,
         Referer: mzfiReferer(detailPath, subjectId),
-        Origin: MZFI_ORIGIN,
+        Origin: mzfiPlayerOrigin,
       },
       signal: AbortSignal.timeout(10000),
     });
@@ -674,9 +730,9 @@ async function mzfiSearch(
   token: string,
   keyword: string
 ): Promise<Array<{ subjectId: string; detailPath: string; title: string; subjectType: number }>> {
-  const res = await fetch(`${MZFI_BASE}/wefeed-h5api-bff/subject/search`, {
+  const res = await fetch(`${MZFI_API}/wefeed-h5api-bff/subject/search`, {
     method: "POST",
-    headers: { ...MZFI_HEADERS, Authorization: `Bearer ${token}`, "Content-Type": "application/json", Origin: MZFI_ORIGIN },
+    headers: { ...MZFI_HEADERS, Authorization: `Bearer ${token}`, "Content-Type": "application/json", Origin: mzfiPlayerOrigin },
     body: JSON.stringify({ keyword, page: 1, perPage: 10 }),
     signal: AbortSignal.timeout(12000),
   });
@@ -816,7 +872,7 @@ async function mzfiResolveInner(opts: {
   for (const s of d.streams || []) {
     if (s.url) {
       sources.push({
-        quality: `${s.resolutions || s.id || "auto"}p`,
+        quality: `${s.resolutions || s.id || "auto"}p${s.codecName ? " " + String(s.codecName).toUpperCase() : ""}`,
         url: s.url, // raw bcdnxw URL — browser + SW Referer:mzfi.me plays it direct
         provider: "mzfi (bcdnxw)",
         type: "mp4",
@@ -926,6 +982,64 @@ async function handleSubtitle(req: Request): Promise<Response> {
   }
 }
 
+
+// ─── vidlink.pro fallback (TMDB-id addressing, bcdnxw-only) ──────────
+// Same MovieBox backend as mzfi, but deterministic per TMDB id (no title
+// search misses). Only bcdnxw-hosted qualities are playable raw in the
+// browser; fzmovies (anti-bot) and bcdn (rejects browser UA) are dropped.
+import nacl from "tweetnacl";
+const VIDLINK_KEY_HEX = "c75136c5668bbfe65a7ecad431a745db68b5f381555b38d8f6c699449cf11fcd";
+const vidlinkCache = new Map<string, CacheEntry>();
+
+function mintVidlinkToken(id: string): string {
+  const key = hexToBytes(VIDLINK_KEY_HEX);
+  const nonce = new Uint8Array(24);
+  const idBytes = new TextEncoder().encode(id);
+  const msg = new Uint8Array(idBytes.length + 8);
+  msg.set(idBytes, 0);
+  new DataView(msg.buffer).setUint32(idBytes.length + 4, Math.floor(Date.now() / 1000) + 5, false);
+  const ct = nacl.secretbox(msg, nonce, key);
+  const combined = new Uint8Array(24 + ct.length);
+  combined.set(nonce, 0);
+  combined.set(ct, 24);
+  let bin = "";
+  for (const b of combined) bin += String.fromCharCode(b);
+  return btoa(bin).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
+}
+
+async function vidlinkResolve(tmdbId: string, kind: "movie" | "tv", season: number, episode: number) {
+  const cacheKey = `vidlink:${kind}:${tmdbId}:${kind === "tv" ? `${season}x${episode}` : "-"}`;
+  const hit = vidlinkCache.get(cacheKey);
+  if (hit && hit.expires > Date.now()) return { ...(hit.data as object), cached: true } as any;
+
+  const token = mintVidlinkToken(tmdbId);
+  const apiPath = kind === "tv" ? `/api/b/tv/${token}/${season}/${episode}` : `/api/b/movie/${token}`;
+  const res = await fetch(`https://vidlink.pro${apiPath}?multiLang=1`, {
+    headers: { "User-Agent": BROWSER_UA, "X-Playback-Environment": "standard", Referer: "https://vidlink.pro/" },
+    signal: AbortSignal.timeout(12000),
+  });
+  if (!res.ok) throw new Error(`vidlink HTTP ${res.status}`);
+  const data: any = await res.json().catch(() => null);
+  const stream = data?.stream;
+  const sources: Array<{ quality: string; url: string; provider: string; type: string }> = [];
+  const qualities = stream?.qualities || {};
+  for (const [q, v] of Object.entries<any>(qualities)) {
+    const u = typeof v === "string" ? v : v?.url;
+    if (u && u.includes("bcdnxw.")) {
+      sources.push({ quality: `${q}p`, url: u, provider: "vidlink (bcdnxw)", type: "mp4" });
+    }
+  }
+  const subtitles = (stream?.captions || [])
+    .filter((c: any) => c?.url)
+    .map((c: any) => ({
+      language: String(c.language || c.label || c.lanName || "Unknown"),
+      url: `/subtitle?url=${encodeURIComponent(c.url)}`,
+    }));
+  const result = { sources, subtitles, provider: "vidlink" };
+  if (sources.length > 0) vidlinkCache.set(cacheKey, { data: result, expires: Date.now() + 50 * 60 * 1000 });
+  return result;
+}
+
 // ─── HTTP server ──────────────────────────────────────────────────────
 export async function handle(req: Request): Promise<Response> {
   const url = new URL(req.url);
@@ -941,7 +1055,7 @@ export async function handle(req: Request): Promise<Response> {
         version: "2.0.0",
         endpoints: [
           "/health", "/lk21/search?q=", "/lk21/resolve?title=&year=&kind=",
-          "/mzfi/resolve?title=&year=&kind=&season=&episode=", "/mzfi/health",
+          "/mzfi/resolve?title=&year=&kind=&season=&episode=", "/mzfi/health", "/vidlink/resolve?tmdbId=&kind=&season=&episode=",
           "/mp4?url=", "/subtitle?url=",
         ],
       },
@@ -964,19 +1078,19 @@ export async function handle(req: Request): Promise<Response> {
     const title = url.searchParams.get("title") || "";
     const year = url.searchParams.get("year") || undefined;
     const kind = (url.searchParams.get("kind") || "movie") as "movie" | "tv";
+    const season = Number(url.searchParams.get("season")) || 1;
+    const episode = Number(url.searchParams.get("episode")) || 1;
     if (!title) return Response.json({ error: "title parameter required" }, { status: 400, headers: CORS });
 
-    // Cache: only successes, 5h TTL (JWT TTL 6h). Failures are not cached —
-    // lk21 might have the movie next time.
-    const cacheKey = `lk21:${kind}:${title}:${year || ""}`;
+    const cacheKey = `lk21:${kind}:${title}:${year || ""}:${kind === "tv" ? `${season}x${episode}` : "-"}`;
     const hit = lk21Cache.get(cacheKey);
     if (hit && hit.expires > Date.now()) {
       return Response.json({ ...(hit.data as object), cached: true }, { headers: CORS });
     }
 
     try {
-      const result = await lk21Resolve(title, year, kind);
-      const responseData = { title, year, kind, ...result };
+      const result = await lk21Resolve(title, year, kind, season, episode);
+      const responseData = { title, year, kind, season, episode, ...result };
       if (result.sources.length > 0) {
         lk21Cache.set(cacheKey, { data: responseData, expires: Date.now() + LK21_CACHE_TTL_MS });
       }
@@ -1021,6 +1135,20 @@ export async function handle(req: Request): Promise<Response> {
         { ok: false, error: e instanceof Error ? e.message.slice(0, 150) : String(e) },
         { headers: CORS }
       );
+    }
+  }
+
+  if (path === "/vidlink/resolve" || path === "/vidlink/resolve/") {
+    const tmdbId = url.searchParams.get("tmdbId") || "";
+    const kind = (url.searchParams.get("kind") || "movie") as "movie" | "tv";
+    const season = Number(url.searchParams.get("season")) || 1;
+    const episode = Number(url.searchParams.get("episode")) || 1;
+    if (!/^\d+$/.test(tmdbId)) return Response.json({ error: "tmdbId required" }, { status: 400, headers: CORS });
+    try {
+      const result = await vidlinkResolve(tmdbId, kind, season, episode);
+      return Response.json({ tmdbId, kind, season, episode, ...result }, { headers: CORS });
+    } catch (e) {
+      return Response.json({ sources: [], subtitles: [], error: e instanceof Error ? e.message : String(e) }, { status: 502, headers: CORS });
     }
   }
 

@@ -237,114 +237,33 @@ async function resolveStreamInner(
     }
   }
 
-  // ── vidlink.pro via cdn-proxy Worker (hakunaymatata, server-side) ──
-  // The Worker handles vidlink token mint + lk21 AES decryption + idlix scrape.
-  // In static mode (CF Pages / GitHub Pages), NEXT_PUBLIC_CDN_PROXY_URL points
-  // to the Worker; in dev, Next.js rewrites forward to localhost:3003.
-  //
-  // Client-side lk21 (via CORS proxy) is in lk21-client.ts but NOT used here —
-  // public CORS proxies are dead (corsproxy.io 401, allorigins/codetabs timeout).
-  // The Worker is the only reliable path.
-  const params = new URLSearchParams({ kind, season: String(season), episode: String(episode) });
-  const url = proxyUrl(`/vidlink/${tmdbId}?${params}`);
-  const res = await fetch(url);
-  if (!res.ok) {
-    // vidlink failed entirely → try lk21 immediately (if we have title/year).
-    const lk21 = await tryLk21(title, year, kind);
-    if (lk21) return lk21;
-    return { sources: [], subtitles: [], embedUrl: null };
-  }
-  const data = await res.json();
-
-  const hasHls = data.sources?.some((s: any) => s.type === "hls-direct");
-
-  if (hasHls) {
-    // HLS available → zero-egress ad-free path (hls.js direct from sacdn).
-    dbg("vidlink: HLS ok");
-    return data;
+  // ── vidlink.pro fallback via Vercel resolver (TMDB-id, bcdnxw-only) ──
+  let vidlinkSubs: Array<{ language: string; url: string }> = [];
+  try {
+    const vParams = new URLSearchParams({ tmdbId: String(tmdbId), kind, season: String(season), episode: String(episode) });
+    const vRes = await fetch(nobarProxyPath(`/vidlink/resolve?${vParams}`), { signal: AbortSignal.timeout(20000) });
+    if (vRes.ok) {
+      const vData = await vRes.json();
+      vidlinkSubs = (vData.subtitles || []).filter((x: any) => x?.url);
+      if (vData.sources?.length) {
+        dbg(`vidlink: ${vData.sources.length} bcdnxw sources`);
+        return { sources: vData.sources, subtitles: vidlinkSubs, embedUrl: null };
+      }
+    }
+    dbg("vidlink: empty");
+  } catch (e) {
+    dbg(`vidlink: error ${String(e).slice(0, 80)}`);
   }
 
-  // ── try lk21 (putarin) — also via nobar-proxy when available ──
-  const lk21 = await tryLk21(title, year, kind);
+  // ── lk21 (movie + TV episodes) via Vercel resolver ──
+  const lk21 = await tryLk21(title, year, kind, season, episode);
   if (lk21) {
     dbg("lk21: found");
-    const vidlinkSubs = (data.subtitles || []).filter((s: any) => s?.url);
-    if (vidlinkSubs.length > 0) {
-      console.log(`[NOBAR] Merged ${vidlinkSubs.length} vidlink subtitles into lk21 source`);
-      return { ...lk21, subtitles: vidlinkSubs };
-    }
-    return lk21;
+    return vidlinkSubs.length ? { ...lk21, subtitles: vidlinkSubs } : lk21;
   }
   dbg("lk21: empty");
-
-  // NOTE (2026-12-06): videonode.de search was REMOVED from the chain.
-  // It discovered videonode IDs by scraping lk21.de, but lk21.de redirects
-  // to tv13.lk21official.cc which serves a Cloudflare challenge to the
-  // Worker — so /videonode/resolve always returns empty. The direct-ID
-  // endpoint /videonode/play still exists for manual use.
-  // Chain is now: mzfi → vidlink → lk21 → vidlink MP4 (no embed fallback).
-  // (mzfi already ran first, above — not repeated here.)
-
-  // ── lk21 didn't have it → try MP4-through-proxy (ad-free) ──
-  // vidlink.pro returns MP4 sources on bcdn/bcdnxw.hakunaymatata.com, which
-  // blocks browser User-Agent (HTTP 428) AND CF Worker headers (HTTP 427).
-  //
-  // ── lk21 didn't have it → try MP4 sources ──
-  // bcdn. → proxied via CF Worker TCP socket (ad-free)
-  // bcdnxw. → played DIRECTLY in browser (no proxy needed! <video> doesn't
-  //   require CORS for media playback). CF Worker can't reach bcdnxw (427),
-  //   but the browser CAN — bcdnxw blocks CF IPs, not user IPs.
-  // bcdn. → Worker /mp4-socket (no UA, TCP socket, 206)
-  // bcdnxw. → external bcdnxw-proxy (non-CF IP, adds Referer:mzfi.me, 206)
-  //   Set NEXT_PUBLIC_BCDNXW_PROXY_URL env var to your proxy URL.
-  //   If not set, bcdnxw falls through to error recovery (next direct source).
-  const mp4ProxyPath = isStaticMode ? "/mp4-socket" : "/mp4";
-  const bcdnxwProxyUrl = process.env.NEXT_PUBLIC_BCDNXW_PROXY_URL || "";
-  const mp4Sources = (data.sources || [])
-    .filter((s: any) => s.type === "mp4" && s.url)
-    .map((s: any) => {
-      if (s.url.includes("bcdnxw.")) {
-        if (bcdnxwProxyUrl) {
-          // Route through external proxy (non-CF IP, adds Referer:mzfi.me)
-          console.log("[NOBAR] bcdnxw MP4 — via external proxy:", s.quality);
-          return {
-            quality: s.quality,
-            url: `${bcdnxwProxyUrl}/?url=${encodeURIComponent(s.url)}`,
-            provider: s.provider || "vidlink.pro",
-            type: "mp4",
-          };
-        }
-        // No proxy configured — try direct (will likely fail → error recovery)
-        console.log("[NOBAR] bcdnxw MP4 — direct (no proxy, may fail):", s.quality);
-        return {
-          quality: s.quality,
-          url: s.url,
-          provider: s.provider || "vidlink.pro",
-          type: "mp4",
-        };
-      }
-      // bcdn. → proxy via TCP socket (no UA, ad-free)
-      return {
-        quality: s.quality,
-        url: proxyUrl(`${mp4ProxyPath}?url=${encodeURIComponent(s.url)}`),
-        provider: s.provider || "vidlink.pro",
-        type: "mp4",
-      };
-    });
-
-  if (mp4Sources.length > 0) {
-    return {
-      sources: mp4Sources,
-      subtitles: data.subtitles || [],
-      embedUrl: null,
-    };
-  }
-
-  // No direct source found. No embed fallback — owner rule: direct playback only.
-  // The player shows "Stream not available" for these titles.
-  console.log("[NOBAR] No direct sources for this title");
-  dbg("no direct sources");
-  return { sources: [], subtitles: data.subtitles || [], embedUrl: null };
+  // No embed fallback — owner rule: direct playback only.
+  return { sources: [], subtitles: vidlinkSubs, embedUrl: null };
 }
 
 // Try lk21 resolver — returns null if not found or no title provided.
@@ -353,42 +272,23 @@ async function resolveStreamInner(
 async function tryLk21(
   title?: string,
   year?: string,
-  kind: "movie" | "tv" = "movie"
+  kind: "movie" | "tv" = "movie",
+  season: number = 1,
+  episode: number = 1
 ): Promise<null | {
   sources: Array<{ quality: string; url: string; provider: string; type: string; auth?: any }>;
   subtitles: Array<{ language: string; url: string }>;
   embedUrl?: string | null;
 }> {
-  if (!title || kind !== "movie") return null; // TV support TODO
-
-  // ── Non-CF lk21 resolver (optional) ──
-  // NEXT_PUBLIC_LK21_RESOLVER_URL points to a nobar-proxy instance on a
-  // non-Cloudflare host (HF Space / Render / Koyeb / VPS). lk21 rate-limits
-  // CF Worker IPs, so a non-CF resolver is the reliable primary when set;
-  // the Worker stays as fallback. If unset, straight to the Worker.
-  const lk21ResolverUrl = process.env.NEXT_PUBLIC_LK21_RESOLVER_URL || "";
-  const params = new URLSearchParams({ title, kind, ...(year ? { year } : {}) });
-
-  if (lk21ResolverUrl) {
-    try {
-      const res = await fetch(`${lk21ResolverUrl}/lk21/resolve?${params}`, {
-        signal: AbortSignal.timeout(20000),
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.sources?.length > 0) {
-          console.log("[NOBAR] lk21 resolved via non-CF resolver:", data.sources[0].provider);
-          return { sources: data.sources, subtitles: data.subtitles || [], embedUrl: null };
-        }
-      }
-    } catch (e) {
-      console.warn("[NOBAR] non-CF lk21 resolver failed, falling back to Worker:", e);
-    }
-  }
-
+  if (!title) return null;
+  const params = new URLSearchParams({
+    title, kind, season: String(season), episode: String(episode),
+    ...(year ? { year } : {}),
+  });
   try {
-    const url = proxyUrl(`/lk21/resolve?${params}`);
-    const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
+    const res = await fetch(nobarProxyPath(`/lk21/resolve?${params}`), {
+      signal: AbortSignal.timeout(20000),
+    });
     if (!res.ok) return null;
     const data = await res.json();
     if (data.sources?.length > 0) {

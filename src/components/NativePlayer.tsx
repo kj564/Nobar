@@ -405,7 +405,11 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
             console.log("[NOBAR] Using HLS source:", pickedHls.provider, "(", pickedHls.type, ")");
           } else {
             // Pick best MP4 quality (highest resolution number)
-            const best = data.sources.reduce((b: StreamSource, s: StreamSource) =>
+            // Default: highest H.264 up to 1080p (2160 HEVC is ~9GB/film,
+            // opt-in via quality menu); fall back to highest overall.
+            const h264 = data.sources.filter((s: StreamSource) => /h264/i.test(s.quality) && parseInt(s.quality) <= 1080);
+            const pool = h264.length ? h264 : data.sources;
+            const best = pool.reduce((b: StreamSource, s: StreamSource) =>
               parseInt(s.quality) > parseInt(b.quality) ? s : b
             );
             setActiveSource(best);

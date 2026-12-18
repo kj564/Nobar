@@ -171,19 +171,9 @@ async function tryMzfiServer(
         }));
       // Raw bcdnxw first (SW Referer injection, zero egress); proxied
       // variant appended — the player's error recovery advances on failure.
-      const sources: Array<{ quality: string; url: string; provider: string; type: string }> = [];
-      for (const s of data.sources) {
-        if (!s?.url) continue;
-        sources.push(s);
-        if (s.url.includes("bcdnxw.") || s.url.includes("bcdn.")) {
-          sources.push({
-            quality: s.quality,
-            url: nobarProxyPath(`/mp4?url=${encodeURIComponent(s.url)}`),
-            provider: `${s.provider} (proxy)`,
-            type: s.type,
-          });
-        }
-      }
+      // Raw bcdnxw only — /mp4 proxy is disabled on Vercel (410), so no
+      // proxied variants (player error recovery would spin on them).
+      const sources = (data.sources || []).filter((s: any) => s?.url);
       return { sources, subtitles, embedUrl: null };
     }
     if (data.note) {

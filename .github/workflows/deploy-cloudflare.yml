@@ -6,8 +6,17 @@
 # Prerequisites (set these as GitHub repo Secrets → Actions):
 #   CLOUDFLARE_API_TOKEN    — from https://dash.cloudflare.com/profile/api-tokens
 #   CLOUDFLARE_ACCOUNT_ID   — from Workers & Pages dashboard URL
-#   NEXT_PUBLIC_TMDB_API_KEY     — a3ce3ae3ddb29e9417ffcc2889becf9b
-#   NEXT_PUBLIC_CDN_PROXY_URL    — https://nobar-cdn-proxy.<sub>.workers.dev
+#   NEXT_PUBLIC_TMDB_API_KEY     — TMDB API key (set as repo secret; never inline)
+#   NEXT_PUBLIC_CDN_PROXY_URL        — https://nobar-cdn-proxy.<sub>.workers.dev
+#   NEXT_PUBLIC_NOBAR_PROXY_URL      — OPTIONAL: canonical nobar-proxy v2 URL on
+#       a non-CF host (HF Space / Render / Koyeb). Whole bundle: mzfi/
+#       hakunaymatata resolver (play v1+v2 crypto) + lk21 + /mp4 + /subtitle.
+#       See docs/DEPLOY-NON-CF-PROXY.md.
+#   NEXT_PUBLIC_LK21_RESOLVER_URL    — OPTIONAL: legacy alias, same nobar-proxy
+#       URL. Bypasses lk21's CF-IP rate limit.
+#   NEXT_PUBLIC_BCDNXW_PROXY_URL     — OPTIONAL: legacy alias, same nobar-proxy
+#       URL; used for bcdnxw MP4s that the CF Worker cannot reach (427).
+#       All three empty → Worker-only chain (current default).
 #
 # On push to main:
 #   1. Build Next.js static export (out/)
@@ -44,6 +53,9 @@ jobs:
           NEXT_PUBLIC_TMDB_API_KEY: ${{ secrets.NEXT_PUBLIC_TMDB_API_KEY }}
           NEXT_PUBLIC_BASE_PATH: ""
           NEXT_PUBLIC_CDN_PROXY_URL: ${{ secrets.NEXT_PUBLIC_CDN_PROXY_URL }}
+          NEXT_PUBLIC_NOBAR_PROXY_URL: ${{ secrets.NEXT_PUBLIC_NOBAR_PROXY_URL }}
+          NEXT_PUBLIC_LK21_RESOLVER_URL: ${{ secrets.NEXT_PUBLIC_LK21_RESOLVER_URL }}
+          NEXT_PUBLIC_BCDNXW_PROXY_URL: ${{ secrets.NEXT_PUBLIC_BCDNXW_PROXY_URL }}
           BUILD_STATIC: "true"
         run: bun run build
 

@@ -10,7 +10,7 @@
 // On repeat visits, all JS/CSS/images load from cache → instant page load.
 // IMPORTANT: bump CACHE_VERSION on every deploy to force SW update.
 
-const CACHE_VERSION = "nobar-v3";  // v3: bcdnxw Referer injection via SW
+const CACHE_VERSION = "nobar-v4";  // v4: fix dead bcdnxw Referer injection (skip rule shadowed it)
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const IMAGE_CACHE = `${CACHE_VERSION}-images`;
 
@@ -46,7 +46,8 @@ self.addEventListener("fetch", (event) => {
   if (url.hostname.includes("nobar-cdn-proxy")) return;
 
   // Skip video segment requests (handled by hls.js, don't cache).
-  if (url.hostname.includes("stream121.space") || url.hostname.includes("hakunaymatata")) return;
+  if (url.hostname.includes("stream121.space")) return;
+  if (url.hostname.includes("hakunaymatata") && url.hostname !== "bcdnxw.hakunaymatata.com") return;
 
   // 1. Next.js static chunks — network-first (was cache-first, caused stale JS bug).
   //    Next.js chunks ARE immutable (content-hashed), but network-first ensures

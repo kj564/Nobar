@@ -21,7 +21,11 @@ const nobarProxyUrl =
   "https://nobar-stream.vercel.app/api/nobar";
 
 function nobarProxyPath(path: string): string {
-  if (nobarProxyUrl) return `${nobarProxyUrl}${path}`;
+  // Next trailingSlash 308-redirects /mzfi/resolve -> /mzfi/resolve/ and the
+  // redirect response carries no CORS headers, so browser fetch dies with
+  // "Failed to fetch". Always call the trailing-slash form directly.
+  const slashed = path.replace(/^([^?]*[^/?])(\?|$)/, "$1/$2");
+  if (nobarProxyUrl) return `${nobarProxyUrl}${slashed}`;
   const sep = path.includes("?") ? "&" : "?";
   return `${path}${sep}XTransformPort=${NOBAR_PROXY_PORT}`;
 }

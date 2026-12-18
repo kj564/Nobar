@@ -171,9 +171,15 @@ async function tryMzfiServer(
         }));
       // Raw bcdnxw first (SW Referer injection, zero egress); proxied
       // variant appended — the player's error recovery advances on failure.
-      // Raw bcdnxw only — /mp4 proxy is disabled on Vercel (410), so no
-      // proxied variants (player error recovery would spin on them).
-      const sources = (data.sources || []).filter((s: any) => s?.url);
+      // bcdnxw Referer gate: raw browser playback gets 429, so route
+      // hakunaymatata MP4s through the Vercel /mp4 proxy (Referer mzfi).
+      const sources = (data.sources || [])
+        .filter((s: any) => s?.url)
+        .map((s: any) =>
+          s.url.includes("hakunaymatata.com")
+            ? { ...s, url: nobarProxyPath(`/mp4?url=${encodeURIComponent(s.url)}`) }
+            : s
+        );
       return { sources, subtitles, embedUrl: null };
     }
     if (data.note) {
@@ -241,7 +247,10 @@ async function resolveStreamInner(
       vidlinkSubs = (vData.subtitles || []).filter((x: any) => x?.url);
       if (vData.sources?.length) {
         dbg(`vidlink: ${vData.sources.length} bcdnxw sources`);
-        return { sources: vData.sources, subtitles: vidlinkSubs, embedUrl: null };
+        return {
+          sources: vData.sources.map((s: any) => ({ ...s, url: nobarProxyPath(`/mp4?url=${encodeURIComponent(s.url)}`) })),
+          subtitles: vidlinkSubs, embedUrl: null,
+        };
       }
     }
     dbg("vidlink: empty");

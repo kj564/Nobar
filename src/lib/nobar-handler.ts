@@ -344,6 +344,10 @@ async function handleMp4(req: Request): Promise<Response> {
     return new Response("Invalid url parameter", { status: 400, headers: CORS });
   }
   const host = parsed.hostname;
+  // Quota guard: only hakunaymatata CDN hosts may flow through Vercel.
+  if (!/^(bcdnxw|bcdn)\.hakunaymatata\.com$/.test(host)) {
+    return Response.json({ error: "host not allowed" }, { status: 403, headers: CORS });
+  }
   const h: Record<string, string> = { Accept: "*/*" };
 
   if (host.startsWith("bcdnxw.")) {
@@ -367,7 +371,7 @@ async function handleMp4(req: Request): Promise<Response> {
     const res = await fetch(targetUrl, { headers: h, redirect: "follow" });
     const rh: Record<string, string> = {
       ...CORS,
-      "Cache-Control": "public, max-age=3600",
+      "Cache-Control": "private, no-store",
     };
     for (const k of ["content-type", "content-length", "content-range", "accept-ranges"]) {
       const v = res.headers.get(k);
@@ -1156,7 +1160,7 @@ export async function handle(req: Request): Promise<Response> {
     }
   }
 
-  if (path === "/mp4" || path === "/mp4/") return Response.json({ error: "mp4 proxy disabled on Vercel (bandwidth guard); raw browser playback is primary" }, { status: 410, headers: CORS });
+  if (path === "/mp4" || path === "/mp4/") return handleMp4(req);
 
   if (path === "/subtitle" || path === "/subtitle/") return handleSubtitle(req);
 

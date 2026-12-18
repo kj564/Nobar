@@ -1,0 +1,10 @@
+{
+  "name": "nobar-proxy",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Nobar non-CF backend v2 — mzfi/hakunaymatata resolver (play v1+v2 crypto) + lk21 resolver + MP4 proxy (bcdn/bcdnxw) + subtitle SRT-VTT on a non-Cloudflare host",
+  "scripts": {
+    "dev": "bun --hot index.ts",
+    "start": "bun index.ts"
+  }
+}

@@ -2,6 +2,33 @@ const CDN_PROXY_URL = process.env.NEXT_PUBLIC_CDN_PROXY_URL || "";
 const CDN_PROXY_PORT = "3003";
 const isStaticMode = typeof window !== "undefined" && (window.location.hostname.includes("github.io") || CDN_PROXY_URL.length > 0);
 
+// ── nobar-proxy (non-CF backend) — hakunaymatata full support ──
+// Runs the mzfi resolver (play v1 + play/v2 crypto session) + lk21 + /mp4
+// + /subtitle on a host whose IP is not blocked (bcdnxw/mzfi block CF IPs;
+// the browser Origin check forbids play/v2 from the page — server-side only).
+// Canonical env: NEXT_PUBLIC_NOBAR_PROXY_URL. The deploy doc historically
+// sets NEXT_PUBLIC_LK21_RESOLVER_URL / NEXT_PUBLIC_BCDNXW_PROXY_URL to the
+// same bundle — both accepted. Dev (non-static) goes through the local
+// gateway with XTransformPort=3005, so hakunaymatata works without any env.
+const NOBAR_PROXY_PORT = "3005";
+const nobarProxyUrl =
+  process.env.NEXT_PUBLIC_NOBAR_PROXY_URL ||
+  process.env.NEXT_PUBLIC_LK21_RESOLVER_URL ||
+  process.env.NEXT_PUBLIC_BCDNXW_PROXY_URL ||
+  "";
+
+function nobarProxyPath(path: string): string {
+  if (nobarProxyUrl) return `${nobarProxyUrl}${path}`;
+  const sep = path.includes("?") ? "&" : "?";
+  return `${path}${sep}XTransformPort=${NOBAR_PROXY_PORT}`;
+}
+
+// nobar-proxy is reachable when: an explicit URL is configured (static) or
+// we're in dev and the local gateway can forward XTransformPort=3005.
+function hasNobarProxy(): boolean {
+  return !!nobarProxyUrl || !isStaticMode;
+}
+
 function proxyUrl(path: string): string {
   if (isStaticMode && CDN_PROXY_URL) return `${CDN_PROXY_URL}${path}`;
   const sep = path.includes("?") ? "&" : "?";
@@ -83,6 +110,86 @@ export async function resolveStream(
   };
 }
 
+// ── mzfi / hakunaymatata via the non-CF nobar-proxy ──
+// The proxy runs the RE'd mzfi pipeline server-side: token → search →
+// play (v1, then play/v2 with the ECDH+HKDF+HMAC crypto session; the
+// server can send Origin+Referer mzfi.me which browsers cannot) →
+// bcdnxw MP4/HLS URLs + cacdn captions (SRT→VTT via /subtitle).
+// `via` in the response tells which path hit (v1/v2). Sources come back
+// as raw bcdnxw URLs — the Service Worker injects Referer:mzfi.me so the
+// browser plays them direct (zero proxy egress) — plus a proxied variant
+// appended as fallback (NativePlayer advances to the next source on error).
+async function tryMzfiServer(
+  title?: string,
+  year?: string,
+  kind: "movie" | "tv" = "movie",
+  season: number = 1,
+  episode: number = 1
+): Promise<null | {
+  sources: Array<{ quality: string; url: string; provider: string; type: string; auth?: any }>;
+  subtitles: Array<{ language: string; url: string }>;
+  embedUrl?: string | null;
+}> {
+  if (!title) return null;
+  if (isStaticMode && !nobarProxyUrl) return null;
+  if (!hasNobarProxy()) return null;
+
+  const params = new URLSearchParams({
+    title,
+    kind,
+    season: String(season),
+    episode: String(episode),
+    ...(year ? { year } : {}),
+  });
+  try {
+    const res = await fetch(nobarProxyPath(`/mzfi/resolve?${params}`), {
+      signal: AbortSignal.timeout(25000),
+    });
+    if (!res.ok) {
+      dbg(`mzfi-server: HTTP ${res.status}`);
+      return null;
+    }
+    const data = await res.json();
+    if (data.sources?.length > 0) {
+      console.log(
+        `[NOBAR] mzfi (hakunaymatata) resolved via non-CF proxy: via=${data.via}${data.cached ? " cached" : ""}, ${data.sources.length} sources`
+      );
+      dbg(`mzfi-server: ${data.sources.length} sources via=${data.via}${data.cached ? " (cached)" : ""}`);
+      // Absolutize subtitle URLs (the proxy returns /subtitle?url=...).
+      const subtitles = (data.subtitles || [])
+        .filter((s: any) => s?.url)
+        .map((s: any) => ({
+          language: s.language,
+          url: s.url.startsWith("/") ? nobarProxyPath(s.url) : s.url,
+        }));
+      // Raw bcdnxw first (SW Referer injection, zero egress); proxied
+      // variant appended — the player's error recovery advances on failure.
+      const sources: Array<{ quality: string; url: string; provider: string; type: string }> = [];
+      for (const s of data.sources) {
+        if (!s?.url) continue;
+        sources.push(s);
+        if (s.url.includes("bcdnxw.") || s.url.includes("bcdn.")) {
+          sources.push({
+            quality: s.quality,
+            url: nobarProxyPath(`/mp4?url=${encodeURIComponent(s.url)}`),
+            provider: `${s.provider} (proxy)`,
+            type: s.type,
+          });
+        }
+      }
+      return { sources, subtitles, embedUrl: null };
+    }
+    if (data.note) {
+      dbg(`mzfi-server: empty (${data.note})`);
+      console.log("[NOBAR] mzfi proxy:", data.note);
+    }
+  } catch (e) {
+    dbg(`mzfi-server: error ${String(e).slice(0, 80)}`);
+    console.warn("[NOBAR] mzfi proxy failed:", e);
+  }
+  return null;
+}
+
 async function resolveStreamInner(
   tmdbId: number,
   kind: "movie" | "tv" = "movie",
@@ -98,13 +205,19 @@ async function resolveStreamInner(
   resolveDebugLog.length = 0;
   dbg(`resolve: tmdb=${tmdbId} kind=${kind} title="${title || ""}"`);
 
-  // ── PRIMARY: mzfi / MovieBox (hakunaymatata) — full catalog, client-side ──
-  // Owner directive (2026-12-06): hakunaymatata is the MAIN source. mzfi is
-  // the full MovieBox catalog (same backend as vidlink, but a wider catalog —
-  // e.g. Chloe plays here while vidlink has nothing). Tried FIRST; vidlink
-  // (also hakunaymatata) is second, lk21 (putarin) last.
-  // mzfi API: token from /home x-user header, mb_token cookie for /subject/play.
-  // Returns bcdnxw stream URLs → SW intercepts + injects Referer: mzfi.me → 206.
+  // ── PRIMARY: mzfi / hakunaymatata via non-CF nobar-proxy (movie + TV) ──
+  // Owner directive (2026-12-06): hakunaymatata is the MAIN source. The
+  // server resolver handles BOTH movies and series (play/v2 crypto session
+  // + X-Vip-Restrict:0 unlock + per-season TV entries) and returns
+  // bcdnxw MP4 + cacdn captions. Runs before the browser-direct v1 path,
+  // which is origin-gated (SITE_MISMATCH for play/v2, hasResource:false
+  // for v1 cross-origin) and movie-only anyway.
+  if (title) {
+    const mzfiServer = await tryMzfiServer(title, year, kind, season, episode);
+    if (mzfiServer) return mzfiServer;
+  }
+
+  // ── mzfi / MovieBox (hakunaymatata) — browser-direct fallback ──
   if (kind === "movie" && title) {
     try {
       const mzfiClient = await getMzfiClient();
@@ -148,7 +261,7 @@ async function resolveStreamInner(
     return data;
   }
 
-  // ── No HLS → try lk21 (putarin, last resort) ──
+  // ── try lk21 (putarin) — also via nobar-proxy when available ──
   const lk21 = await tryLk21(title, year, kind);
   if (lk21) {
     dbg("lk21: found");
@@ -244,8 +357,33 @@ async function tryLk21(
   embedUrl?: string | null;
 }> {
   if (!title || kind !== "movie") return null; // TV support TODO
+
+  // ── Non-CF lk21 resolver (optional) ──
+  // NEXT_PUBLIC_LK21_RESOLVER_URL points to a nobar-proxy instance on a
+  // non-Cloudflare host (HF Space / Render / Koyeb / VPS). lk21 rate-limits
+  // CF Worker IPs, so a non-CF resolver is the reliable primary when set;
+  // the Worker stays as fallback. If unset, straight to the Worker.
+  const lk21ResolverUrl = process.env.NEXT_PUBLIC_LK21_RESOLVER_URL || "";
+  const params = new URLSearchParams({ title, kind, ...(year ? { year } : {}) });
+
+  if (lk21ResolverUrl) {
+    try {
+      const res = await fetch(`${lk21ResolverUrl}/lk21/resolve?${params}`, {
+        signal: AbortSignal.timeout(20000),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.sources?.length > 0) {
+          console.log("[NOBAR] lk21 resolved via non-CF resolver:", data.sources[0].provider);
+          return { sources: data.sources, subtitles: data.subtitles || [], embedUrl: null };
+        }
+      }
+    } catch (e) {
+      console.warn("[NOBAR] non-CF lk21 resolver failed, falling back to Worker:", e);
+    }
+  }
+
   try {
-    const params = new URLSearchParams({ title, kind, ...(year ? { year } : {}) });
     const url = proxyUrl(`/lk21/resolve?${params}`);
     const res = await fetch(url, { signal: AbortSignal.timeout(20000) });
     if (!res.ok) return null;

@@ -1,0 +1,32 @@
+# Keep the nobar-proxy (non-CF backend) awake.
+#
+# Free Hugging Face Spaces sleep after ~48h without traffic; a cold start
+# in the middle of a nobar session means a 30-60s stall before playback.
+# Ping /health every 15 minutes to keep the Space warm and the mzfi/lk21
+# caches (5h TTL) populated.
+#
+# Setup (see docs/DEPLOY-NON-CF-PROXY.md):
+#   Repo → Settings → Secrets and variables → Actions →
+#   New repository secret:
+#     NOBAR_PROXY_HEALTH_URL = https://<user>-nobar-proxy.hf.space/health
+#
+# Skips silently while NOBAR_PROXY_HEALTH_URL is unset (e.g. before the
+# Space exists), and swallows individual ping failures (|| true) so one
+# flaky ping never shows a red cross.
+name: Keep nobar-proxy awake
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    if: ${{ secrets.NOBAR_PROXY_HEALTH_URL != '' }}
+    steps:
+      - name: Ping /health
+        run: curl -fsS "${{ secrets.NOBAR_PROXY_HEALTH_URL }}" || true

@@ -4,6 +4,13 @@
 > (lk21 resolver + **mzfi/hakunaymatata resolver (play v1+v2 crypto)** +
 > MP4 proxy bcdn/bcdnxw + subtitle SRT→VTT + health, satu proses Bun).
 
+> **UPDATE 2026-12-18 — HF Docker Space kini berbayar.** Hugging Face
+> mengubah kebijakan: Docker Space sekarang butuh langganan PRO; yang
+> gratis tinggal Static Space, dan Static tidak bisa menjalankan proxy
+> Bun kita. Urutan opsi di bawah di-re-rank: **Render free → Koyeb free
+> → HF Space (PRO, cadangan)**. Bundle-nya sama persis, tinggal ganti
+> host — service membaca `PORT` dari env, jadi tanpa perubahan kode.
+
 ## Kenapa butuh host non-CF?
 
 CF Worker (`nobar-cdn-proxy`) bagus untuk static hosting, tapi **egress IP-nya
@@ -55,39 +62,44 @@ Catatan lanskap Desember 2026: **vidlink kini mengembalikan MP4 di
 lagi. Chain efektif sekarang: `mzfi (browser) → lk21 (Worker)`. Karena itu
 penggantian peran lk21-resolver oleh host non-CF = dampaknya besar.
 
-## Opsi hosting, diranking
+### 1. Render.com — GRATIS, opsi utama (pengganti HF)
 
-### 1. Hugging Face Spaces (REKOMENDASI — gratis, tanpa kartu)
+- Free web service: 512MB RAM / 0.1 CPU, **tidur setelah 15 menit idle**,
+  cold start 30–60 detik → keep-alive wajib dan **sudah siap**:
+  workflow `keep-alive.yml` ping `/health` tiap 10 menit (cron GitHub
+  Actions bisa telat beberapa menit, jadi idealnya plus UptimeRobot /
+  cron-job.org tiap 5 menit — dua-duanya gratis).
+- Egress **bukan IP CF** → lk21/bcdnxw tidak memblokir.
+- **Blueprint siap pakai: `render.yaml` di root repo.** Langkah:
+  1. Dashboard Render → New + → **Blueprint** → connect repo `kj564/Nobar`.
+  2. Render membaca `render.yaml` (runtime Docker, context
+     `mini-services/nobar-proxy`, health check `/health`) → Apply.
+  3. Build ~1–2 menit → test `https://<app>.onrender.com/health`.
+- Tanpa blueprint juga bisa: New Web Service → connect repo → Runtime:
+  **Docker** → root dir `mini-services/nobar-proxy` → Create.
+- 750 jam instance gratis/bulan — cukup untuk 1 service nyala 24/7.
 
-- Docker Space, CPU Basic gratis: 2 vCPU / 16GB RAM.
-- URL publik HTTPS: `https://<user>-<space>.hf.space` — egress **bukan IP CF**.
-- Tidur setelah ~48 jam tanpa trafik → pasang keep-alive ping `/health`
-  tiap 10–15 menit (UptimeRobot / cron-job.org, gratis).
-- CORS kita kontrol sendiri (sudah `ACAO:*`).
+### 2. Koyeb — GRATIS, scale-to-zero
 
-**Langkah deploy (tanpa git, ~5 menit):**
-1. Login huggingface.co → New Space → nama `nobar-proxy`, SDK: **Docker**.
-2. Upload 3 file dari `mini-services/nobar-proxy/`: `README.md` (sudah berisi
-   front-matter `sdk: docker`, `app_port: 7860`), `Dockerfile`, `index.ts`.
-3. Space build otomatis (~1–2 menit) → test `https://<user>-nobar-proxy.hf.space/health`.
-4. Masukkan URL ke GitHub Secrets (lihat bawah).
+- Cold start cepat (~beberapa detik) karena scale-to-zero.
+- Deploy: Dashboard → Create App → GitHub `kj564/Nobar` → Builder:
+  **Docker** → Dockerfile path `mini-services/nobar-proxy/Dockerfile` →
+  instance **Free**. Koyeb meng-inject `PORT` (default 8000) — service
+  kita sudah membacanya, tanpa perubahan kode.
+- URL: `https://<app>-<org>.koyeb.app`; health check diarahkan ke `/health`.
 
-**Langkah deploy (via git):**
-```bash
-git clone https://huggingface.co/spaces/<user>/nobar-proxy
-cp mini-services/nobar-proxy/{index.ts,Dockerfile,README.md} nobar-proxy/
-cd nobar-proxy && git add . && git commit -m "deploy" && git push
-```
+### 3. Hugging Face Spaces — kini BERBAYAR (PRO), opsi cadangan
 
-### 2. Render.com — gratis, sleep 15 menit
-
-- 512MB, tidur setelah 15 menit idle, cold start 30–60 detik (wajib keep-alive).
-- Deploy: New Web Service → connect repo → Runtime: Docker → root dir
-  `mini-services/nobar-proxy` → URL `https://<app>.onrender.com`.
-
-### 3. Koyeb — gratis, scale-to-zero
-
-- Cold start cepat (~beberapa detik). Deploy via GitHub connect.
+- Dulu peringkat #1: Docker Space CPU Basic gratis (2 vCPU / 16GB RAM).
+  **Perubahan kebijakan Desember 2026: Docker Space wajib langganan
+  PRO**; yang gratis tinggal Static Space yang tidak bisa menjalankan
+  proxy. Akun `kamja564` sudah dibuat, tapi tanpa PRO tidak bisa membuat
+  Docker Space — belum ada Space yang dibuat, jadi tidak ada yang perlu
+  di-rollback.
+- Kalau nanti langganan PRO: 3 file yang sama tetap dipakai tanpa
+  perubahan kode — `README.md` (front-matter `sdk: docker`,
+  `app_port: 7860`), `Dockerfile`, `index.ts` → New Space → SDK Docker
+  → build otomatis ~1–2 menit → `https://<user>-nobar-proxy.hf.space/health`.
 
 ### 4. Oracle Cloud "Always Free" — terbaik jangka panjang
 
@@ -115,14 +127,14 @@ cd nobar-proxy && git add . && git commit -m "deploy" && git push
   tapi limit durasi 10–60 detik bikin streaming MP4 rapuh.)
 - **Railway** — trial credit sekali, habis → bayar.
 
-## Setelah dapat URL (mis. `https://<user>-nobar-proxy.hf.space`)
+## Setelah dapat URL (mis. `https://nobar-proxy-xxxx.onrender.com`)
 
 1. GitHub repo → Settings → Secrets and variables → Actions → New repository
    secret (dua-duanya):
    ```
-   NEXT_PUBLIC_LK21_RESOLVER_URL = https://<user>-nobar-proxy.hf.space
-   NEXT_PUBLIC_BCDNXW_PROXY_URL  = https://<user>-nobar-proxy.hf.space
-   NEXT_PUBLIC_NOBAR_PROXY_URL   = https://<user>-nobar-proxy.hf.space
+   NEXT_PUBLIC_LK21_RESOLVER_URL = https://nobar-proxy-xxxx.onrender.com
+   NEXT_PUBLIC_BCDNXW_PROXY_URL  = https://nobar-proxy-xxxx.onrender.com
+   NEXT_PUBLIC_NOBAR_PROXY_URL   = https://nobar-proxy-xxxx.onrender.com
    ```
    (`NEXT_PUBLIC_NOBAR_PROXY_URL` adalah env kanonik untuk seluruh bundle —
    mzfi + lk21 + /mp4 + /subtitle. Dua env lama tetap diterima.)
@@ -134,20 +146,18 @@ cd nobar-proxy && git add . && git commit -m "deploy" && git push
    (fallback) → vidlink MP4 (via Worker /mp4-socket; bcdnxw → nobar-proxy /mp4)
    ```
 
-## Keep-alive contoh (GitHub Actions, gratis)
+## Keep-alive (GitHub Actions, gratis)
 
-```yaml
-# .github/workflows/keep-alive.yml
-name: Keep nobar-proxy awake
-on:
-  schedule: [{ cron: "*/15 * * * *" }]
-  workflow_dispatch:
-jobs:
-  ping:
-    runs-on: ubuntu-latest
-    steps:
-      - run: curl -fsS "${{ secrets.NOBAR_PROXY_HEALTH_URL }}" || true
+Sudah terpasang sebagai `.github/workflows/keep-alive.yml` — ping `/health`
+tiap 10 menit, skip otomatis selama secret belum di-set. Set secret:
+
 ```
+NOBAR_PROXY_HEALTH_URL = https://<app>.onrender.com/health
+```
+
+Untuk Render free, pasang juga UptimeRobot (gratis, tiap 5 menit) sebagai
+pinger utama — cron GitHub Actions bisa terlambat beberapa menit sehingga
+jarak antar-ping kadang melewati batas idle 15 menit.
 
 ## Testing checklist setelah deploy
 

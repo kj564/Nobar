@@ -870,10 +870,9 @@ async function mzfiResolveInner(opts: {
 
   const sources: MzfiSource[] = [];
   for (const s of d.streams || []) {
-    // Drop sub-2160 HEVC duplicates: Chrome (Windows) often cannot decode
-    // HEVC and the player error-recovery cycles through them forever.
-    // H.264 covers 360-1080; HEVC stays only as the 2160 opt-in.
-    if (/hevc/i.test(String(s.codecName || "")) && Number(s.resolutions) < 2160) continue;
+    // HEVC only (owner test 2026-12-18): H.264 /bt/ paths fail playback,
+    // HEVC /resource/h265/ paths are the playable ones.
+    if (!/hevc/i.test(String(s.codecName || ""))) continue;
     if (s.url) {
       sources.push({
         quality: `${s.resolutions || s.id || "auto"}p${s.codecName ? " " + String(s.codecName).toUpperCase() : ""}`,

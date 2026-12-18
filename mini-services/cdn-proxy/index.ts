@@ -27,6 +27,14 @@ import { unzipSync } from "fflate";
 // (vs OpenSubtitles free: 5 downloads/day + login required for download).
 // Search by TMDB id; download raw files via unpack=1 (or unzip the .zip
 // fallback). Secret: SUBDL_API_KEY (wrangler secret put, never in repo).
+// Edge cache exists only on Cloudflare Workers. In Bun dev there is no
+// `caches` global, so fall back to a no-op cache instead of crashing.
+function edgeCache(): any {
+  const c = (globalThis as any).caches;
+  if (c?.default) return c.default;
+  return { match: async () => undefined, put: async () => {} };
+}
+
 const SUBDL_API = "https://api.subdl.com/api/v1";
 const SUBDL_DL = "https://dl.subdl.com";
 
@@ -365,7 +373,7 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
     // URLs themselves expire after ~30 min (sign+t). Caching for 10 min is
     // safe and drops vidlink API calls by ~99% for popular movies.
     const cacheKey = `vidlink:v2:${kind}:${tmdbId}:${season}:${episode}`;
-    const cache = (caches as any).default;
+    const cache = edgeCache();
     const cacheReq = new Request(`https://nobar-cdn-proxy.internal/${cacheKey}`);
     const cached = await cache.match(cacheReq);
     if (cached) {
@@ -503,7 +511,7 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
     // caching, every page load re-fetches from cacdn → adds latency + load
     // on cacdn. With CF edge cache, the second viewer gets instant VTT.
     const cacheKey = `subtitle:${targetUrl}`;
-    const cache = (caches as any).default;
+    const cache = edgeCache();
     const cacheReq = new Request(`https://nobar-cdn-proxy.internal/${cacheKey}`);
     const cached = await cache.match(cacheReq);
     if (cached) {
@@ -563,7 +571,7 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
       return Response.json({ subtitles: [] }, { headers: corsHeaders });
     }
 
-    const cache = (caches as any).default;
+    const cache = edgeCache();
     const listReq = new Request(`https://nobar-cdn-proxy.internal/sub-list2:${type}:${tmdbId}:${season}:${episode}`);
     const listCached = await cache.match(listReq);
     if (listCached) {
@@ -648,7 +656,7 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
   // VTT, re-downloading on edge-cache miss.
   if (path === "/subtitles/vtt") {
     const src = url.searchParams.get("src") || "os";
-    const cache = (caches as any).default;
+    const cache = edgeCache();
     const vttHeaders = new Headers(corsHeaders);
     vttHeaders.set("Content-Type", "text/vtt; charset=utf-8");
     vttHeaders.set("Cache-Control", "public, max-age=86400");
@@ -1010,7 +1018,7 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
     // calls return hasResource=false. Caching means we only hit h5-api ONCE
     // per movie, then serve from edge cache forever.
     const cacheKey = `mzfi-play:${subjectId}:${detailPath}`;
-    const cache = (caches as any).default;
+    const cache = edgeCache();
     const cacheReq = new Request(`https://nobar-cdn-proxy.internal/${cacheKey}`);
     const cached = await cache.match(cacheReq);
     if (cached) {
@@ -1143,7 +1151,7 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
     try {
       // Cache: lk21.de scraping is expensive (CF challenge may rate-limit)
       const cacheKey = `videonode:${title}:${year}`;
-      const cache = (caches as any).default;
+      const cache = edgeCache();
       const cacheReq = new Request(`https://nobar-cdn-proxy.internal/${cacheKey}`);
       const cached = await cache.match(cacheReq);
       if (cached) return cached.clone();
@@ -1221,7 +1229,7 @@ async function handleRequestInner(req: Request, env?: any): Promise<Response> {
     // Without caching, 100 users browsing 10 movies each = 1000 fetches
     // → instant 403 ban.
     const cacheKey = `lk21:${kind}:${title}:${year || ""}`;
-    const cache = (caches as any).default;
+    const cache = edgeCache();
     const cacheReq = new Request(`https://nobar-cdn-proxy.internal/${cacheKey}`);
     const cached = await cache.match(cacheReq);
     if (cached) {

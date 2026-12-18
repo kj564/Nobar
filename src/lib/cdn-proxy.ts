@@ -15,7 +15,10 @@ const nobarProxyUrl =
   process.env.NEXT_PUBLIC_NOBAR_PROXY_URL ||
   process.env.NEXT_PUBLIC_LK21_RESOLVER_URL ||
   process.env.NEXT_PUBLIC_BCDNXW_PROXY_URL ||
-  "";
+  // Default: resolver on Vercel (project nobar-stream, region sin1, egress
+  // AWS — not blocked by enacdn like CF IPs). Public URL, not a secret.
+  // /mp4 is disabled there; playback is raw from the browser.
+  "https://nobar-stream.vercel.app/api/nobar";
 
 function nobarProxyPath(path: string): string {
   if (nobarProxyUrl) return `${nobarProxyUrl}${path}`;

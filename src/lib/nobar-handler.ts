@@ -1065,7 +1065,7 @@ async function vidlinkResolve(tmdbId: string, kind: "movie" | "tv", season: numb
   const qualities = stream?.qualities || {};
   for (const [q, v] of Object.entries<any>(qualities)) {
     const u = typeof v === "string" ? v : v?.url;
-    if (u && (u.includes("bcdnxw.") || u.includes("fzmovies"))) {
+    if (u && u.includes("bcdnxw.")) {
       sources.push({ quality: `${q}p`, url: u, provider: u.includes("fzmovies") ? "vidlink (fzmovies)" : "vidlink (bcdnxw)", type: "mp4" });
     }
   }

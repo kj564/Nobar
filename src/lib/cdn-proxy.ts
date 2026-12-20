@@ -102,13 +102,14 @@ export async function resolveStream(
   season: number = 1,
   episode: number = 1,
   title?: string,
-  year?: string
+  year?: string,
+  runtimeMin?: number
 ): Promise<{
   sources: Array<{ quality: string; url: string; provider: string; type: string; auth?: any }>;
   subtitles: Array<{ language: string; url: string }>;
   embedUrl?: string | null;
 }> {
-  const result = await resolveStreamInner(tmdbId, kind, season, episode, title, year);
+  const result = await resolveStreamInner(tmdbId, kind, season, episode, title, year, runtimeMin);
   // No video → subtitles are useless; skip the fallback fetch.
   if (!result.sources?.length) return result;
   return {
@@ -131,7 +132,8 @@ async function tryMzfiServer(
   year?: string,
   kind: "movie" | "tv" = "movie",
   season: number = 1,
-  episode: number = 1
+  episode: number = 1,
+  runtimeMin?: number
 ): Promise<null | {
   sources: Array<{ quality: string; url: string; provider: string; type: string; auth?: any }>;
   subtitles: Array<{ language: string; url: string }>;
@@ -147,6 +149,7 @@ async function tryMzfiServer(
     season: String(season),
     episode: String(episode),
     ...(year ? { year } : {}),
+    ...(runtimeMin ? { runtime: String(runtimeMin) } : {}),
   });
   try {
     const res = await fetch(nobarProxyPath(`/mzfi/resolve?${params}`), {
@@ -199,7 +202,8 @@ async function resolveStreamInner(
   season: number = 1,
   episode: number = 1,
   title?: string,
-  year?: string
+  year?: string,
+  runtimeMin?: number
 ): Promise<{
   sources: Array<{ quality: string; url: string; provider: string; type: string; auth?: any }>;
   subtitles: Array<{ language: string; url: string }>;
@@ -216,7 +220,7 @@ async function resolveStreamInner(
   // which is origin-gated (SITE_MISMATCH for play/v2, hasResource:false
   // for v1 cross-origin) and movie-only anyway.
   if (title) {
-    const mzfiServer = await tryMzfiServer(title, year, kind, season, episode);
+    const mzfiServer = await tryMzfiServer(title, year, kind, season, episode, runtimeMin);
     if (mzfiServer) return mzfiServer;
   }
 

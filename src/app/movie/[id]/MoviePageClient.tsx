@@ -360,6 +360,7 @@ export function MoviePageClient() {
             title={title}
             kind="movie"
             year={formatYear(detail.release_date)}
+            runtimeMin={detail.runtime || undefined}
           />
         </div>
 

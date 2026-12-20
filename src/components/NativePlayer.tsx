@@ -75,9 +75,10 @@ type NativePlayerProps = {
   season?: number;
   episode?: number;
   year?: string;
+  runtimeMin?: number;
 };
 
-export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, year }: NativePlayerProps) {
+export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, year, runtimeMin }: NativePlayerProps) {
   const [sources, setSources] = useState<StreamSource[]>([]);
   // Resolve trace for ?debug=1 (shows which source step failed).
   const [debugLines, setDebugLines] = useState<string[]>([]);
@@ -350,7 +351,7 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
     // Use CDN proxy resolver (works in both dev + GitHub Pages static mode).
     // Pass title + year so the resolver can try lk21 as a fallback source
     // when vidlink.pro has no HLS stream for this title.
-    resolveStream(tmdbId, kind, season, episode, title, year)
+    resolveStream(tmdbId, kind, season, episode, title, year, runtimeMin)
       .then(async (data) => {
         if (cancelled) return;
         

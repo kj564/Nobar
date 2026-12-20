@@ -285,6 +285,9 @@ async function lk21Resolve(
     }
   }
   if (kind !== "tv" && (!best || bestScore < 60)) return { sources: [], subtitles: [] };
+  if (kind === "movie" && year && Number(year) > new Date().getFullYear()) {
+    return { sources: [], subtitles: [] }; // unreleased: any match is fake
+  }
   if (kind === "movie" && year && best) {
     const ym = best.slug.match(/(19|20)\d{2}$/);
     if (ym && Math.abs(Number(ym[0]) - Number(year)) > 1) return { sources: [], subtitles: [] };

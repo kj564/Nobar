@@ -1060,18 +1060,30 @@ async function vidlinkResolve(tmdbId: string, kind: "movie" | "tv", season: numb
   const token = mintVidlinkToken(tmdbId);
   const apiPath = kind === "tv" ? `/api/b/tv/${token}/${season}/${episode}` : `/api/b/movie/${token}`;
   const res = await fetch(`https://vidlink.pro${apiPath}?multiLang=1`, {
-    headers: { "User-Agent": BROWSER_UA, "X-Playback-Environment": "standard", Referer: "https://vidlink.pro/" },
+    headers: { "User-Agent": BROWSER_UA, "X-Playback-Environment": "hls", Referer: "https://vidlink.pro/" },
     signal: AbortSignal.timeout(12000),
   });
   if (!res.ok) throw new Error(`vidlink HTTP ${res.status}`);
   const data: any = await res.json().catch(() => null);
   const stream = data?.stream;
-  const sources: Array<{ quality: string; url: string; provider: string; type: string }> = [];
+  const sources: Array<{ quality: string; url: string; provider: string; type: string; ref?: string }> = [];
+  // HLS playlist (sbcdn/sacdn) with Edge-Cache-Cookie header auth:
+  // browser cannot set Cookie cross-origin, so route via /hls proxy.
+  if (stream?.playlist && stream?.deliveryType === "hls") {
+    const ck = stream.playlistHeaders?.Cookie || stream.playlistHeaders?.cookie || "";
+    const rf = stream.playlistHeaders?.Referer || stream.playlistHeaders?.referer || "";
+    sources.push({
+      quality: "Auto",
+      url: `/hls/manifest?url=${encodeURIComponent(stream.playlist)}&ck=${encodeURIComponent(ck)}&ref=${encodeURIComponent(rf)}`,
+      provider: "vidlink (hls)",
+      type: "hls",
+    });
+  }
   const qualities = stream?.qualities || {};
   for (const [q, v] of Object.entries<any>(qualities)) {
     const u = typeof v === "string" ? v : v?.url;
-    if (u && u.includes("bcdnxw.")) {
-      sources.push({ quality: `${q}p`, url: u, provider: "vidlink (bcdnxw)", type: "mp4", ref: (v?.headers?.referer || "").includes("filmboom") ? "filmboom" : undefined } as any);
+    if (u && (u.includes("bcdnxw.") || u.includes("bcdn."))) {
+      sources.push({ quality: `${q}p`, url: u, provider: u.includes("bcdnxw.") ? "vidlink (bcdnxw)" : "vidlink (bcdn)", type: "mp4", ref: (v?.headers?.referer || v?.headers?.Referer || "").includes("filmboom") ? "filmboom" : undefined });
     }
   }
   const subtitles = (stream?.captions || [])
@@ -1199,6 +1211,8 @@ export async function handle(req: Request): Promise<Response> {
   }
 
   if (path === "/mp4" || path === "/mp4/") return handleMp4(req);
+  if (path === "/hls/manifest" || path === "/hls/manifest/") return handleHlsManifest(req);
+  if (path === "/hls/segment" || path === "/hls/segment/") return handleHlsSegment(req);
 
   if (path === "/subtitle" || path === "/subtitle/") return handleSubtitle(req);
 
@@ -1214,3 +1228,56 @@ export async function handle(req: Request): Promise<Response> {
   );
 }
 
+
+// ─── HLS proxy: Edge-Cache-Cookie injection + segment rewrite ────────
+function hlsHeaders(url: URL): Record<string, string> {
+  const h: Record<string, string> = { "User-Agent": BROWSER_UA, Accept: "*/*" };
+  const ck = url.searchParams.get("ck");
+  const ref = url.searchParams.get("ref");
+  if (ck) h["Cookie"] = ck;
+  if (ref) { h["Referer"] = ref; try { h["Origin"] = new URL(ref).origin; } catch {} }
+  return h;
+}
+async function handleHlsManifest(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  const target = url.searchParams.get("url") || "";
+  if (!/^https:\/\/[a-z0-9.-]*hakunaymatata\.com\//.test(target)) {
+    return Response.json({ error: "host not allowed" }, { status: 403, headers: CORS });
+  }
+  try {
+    const res = await fetch(target, { headers: hlsHeaders(url), signal: AbortSignal.timeout(20000) });
+    if (!res.ok) return Response.json({ error: `manifest HTTP ${res.status}` }, { status: 502, headers: CORS });
+    const text = await res.text();
+    const ck = url.searchParams.get("ck") || "";
+    const ref = url.searchParams.get("ref") || "";
+    const rewritten = text.split("\n").map((line) => {
+      const t = line.trim();
+      if (!t || t.startsWith("#")) return line;
+      const abs = new URL(t, target).toString();
+      return `/api/nobar/hls/segment/?url=${encodeURIComponent(abs)}&ck=${encodeURIComponent(ck)}&ref=${encodeURIComponent(ref)}`;
+    }).join("\n");
+    return new Response(rewritten, { headers: { ...CORS, "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store" } });
+  } catch (e: any) {
+    return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
+  }
+}
+async function handleHlsSegment(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  const target = url.searchParams.get("url") || "";
+  if (!/^https:\/\/[a-z0-9.-]*hakunaymatata\.com\//.test(target)) {
+    return Response.json({ error: "host not allowed" }, { status: 403, headers: CORS });
+  }
+  const h = hlsHeaders(url);
+  const range = req.headers.get("range");
+  if (range) h["Range"] = range;
+  try {
+    const res = await fetch(target, { headers: h, signal: AbortSignal.timeout(60000) });
+    const headers: Record<string, string> = { ...CORS, "Cache-Control": "no-store" };
+    for (const k of ["content-type", "content-length", "content-range", "accept-ranges"]) {
+      const v = res.headers.get(k); if (v) headers[k] = v;
+    }
+    return new Response(res.body, { status: res.status, headers });
+  } catch (e: any) {
+    return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
+  }
+}

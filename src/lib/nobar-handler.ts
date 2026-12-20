@@ -285,6 +285,10 @@ async function lk21Resolve(
     }
   }
   if (kind !== "tv" && (!best || bestScore < 60)) return { sources: [], subtitles: [] };
+  if (kind === "movie" && year && best) {
+    const ym = best.slug.match(/(19|20)\d{2}$/);
+    if (ym && Math.abs(Number(ym[0]) - Number(year)) > 1) return { sources: [], subtitles: [] };
+  }
 
   // TV: episode pages are deterministic — /nonton/{slug}-s{S}e{E}/
   // (verified live 2026-12-18, same putarin/puterin pipeline as movies).
@@ -733,7 +737,7 @@ function mzfiNormTitle(s: string): string {
 async function mzfiSearch(
   token: string,
   keyword: string
-): Promise<Array<{ subjectId: string; detailPath: string; title: string; subjectType: number }>> {
+): Promise<Array<{ subjectId: string; detailPath: string; title: string; subjectType: number; releaseYear: number; durationSec: number }>> {
   const res = await fetch(`${MZFI_API}/wefeed-h5api-bff/subject/search`, {
     method: "POST",
     headers: { ...MZFI_HEADERS, Authorization: `Bearer ${token}`, "Content-Type": "application/json", Origin: mzfiPlayerOrigin },
@@ -747,6 +751,8 @@ async function mzfiSearch(
     detailPath: String(i.detailPath || ""),
     title: String(i.title || ""),
     subjectType: Number(i.subjectType || 1),
+    releaseYear: Number(String(i.releaseDate || "").slice(0, 4)) || 0,
+    durationSec: Number(i.duration) || 0,
   }));
 }
 
@@ -796,8 +802,9 @@ async function mzfiResolveInner(opts: {
   kind: "movie" | "tv";
   season: number;
   episode: number;
+  runtimeMin?: number;
 }): Promise<{ sources: MzfiSource[]; subtitles: Array<{ language: string; url: string }>; via: string; note?: string }> {
-  const { title, year, kind, season, episode } = opts;
+  const { title, year, kind, season, episode, runtimeMin } = opts;
   const deadline = Date.now() + 20000;
 
   const token = await mzfiGetToken();
@@ -841,7 +848,19 @@ async function mzfiResolveInner(opts: {
       else if (rm && seasonNum >= Number(rm[1]) && seasonNum <= Number(rm[2])) score += 20;
       else if (!sm && !rm) score += 5;
     }
-    if (year && t.includes(year)) score += 5;
+    // Year + duration verification (search items carry releaseDate and
+    // duration seconds). Same-title remakes and unreleased titles must
+    // not match a different film: year conflict hard-rejects movies.
+    if (score > 0 && kind === "movie" && year && e.releaseYear) {
+      if (Math.abs(e.releaseYear - Number(year)) <= 1) score += 40;
+      else score = 0;
+    }
+    if (score > 0 && runtimeMin && e.durationSec) {
+      const wantSec = runtimeMin * 60;
+      const tol = kind === "movie" ? Math.max(300, wantSec * 0.12) : Math.max(900, wantSec * 0.5);
+      if (Math.abs(e.durationSec - wantSec) <= tol) score += 50;
+      else if (kind === "movie") score = 0;
+    }
     if (score > bestScore) {
       bestScore = score;
       best = e;
@@ -925,8 +944,9 @@ async function mzfiResolve(opts: {
   kind: "movie" | "tv";
   season: number;
   episode: number;
+  runtimeMin?: number;
 }): Promise<{ sources: MzfiSource[]; subtitles: Array<{ language: string; url: string }>; via: string; note?: string; cached?: boolean }> {
-  const key = `mzfi:${opts.kind}:${opts.title}:${opts.year || ""}:${opts.kind === "tv" ? `${opts.season}x${opts.episode}` : "-"}`;
+  const key = `mzfi:${opts.kind}:${opts.title}:${opts.year || ""}:${opts.runtimeMin || ""}:${opts.kind === "tv" ? `${opts.season}x${opts.episode}` : "-"}`;
   const hit = mzfiCache.get(key);
   if (hit && hit.expires > Date.now()) {
     return { ...(hit.data as object), cached: true } as any;
@@ -1122,7 +1142,8 @@ export async function handle(req: Request): Promise<Response> {
     const episode = Number(url.searchParams.get("episode")) || 1;
     if (!title) return Response.json({ error: "title parameter required" }, { status: 400, headers: CORS });
 
-    const result = await mzfiResolve({ title, year, kind, season, episode });
+    const runtimeMin = Number(url.searchParams.get("runtime")) || undefined;
+    const result = await mzfiResolve({ title, year, kind, season, episode, runtimeMin });
     return Response.json(
       { title, year: year || "", kind, season, episode, ...result },
       { headers: CORS }

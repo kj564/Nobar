@@ -212,6 +212,27 @@ async function resolveStreamInner(
   resolveDebugLog.length = 0;
   dbg(`resolve: tmdb=${tmdbId} kind=${kind} title="${title || ""}"`);
 
+  // ── PRIMARY: vidlink.pro via Vercel resolver (TMDB-id, zero mismatch) ──
+  let vidlinkSubs: Array<{ language: string; url: string }> = [];
+  try {
+    const vParams = new URLSearchParams({ tmdbId: String(tmdbId), kind, season: String(season), episode: String(episode) });
+    const vRes = await fetch(nobarProxyPath(`/vidlink/resolve?${vParams}`), { signal: AbortSignal.timeout(20000) });
+    if (vRes.ok) {
+      const vData = await vRes.json();
+      vidlinkSubs = (vData.subtitles || []).filter((x: any) => x?.url);
+      if (vData.sources?.length) {
+        dbg(`vidlink: ${vData.sources.length} bcdnxw sources`);
+        return {
+          sources: vData.sources.map((s: any) => ({ ...s, url: s.type === "hls" ? nobarProxyPath(s.url) : nobarProxyPath(`/mp4?url=${encodeURIComponent(s.url)}${s.ref ? `&ref=${s.ref}` : ""}`) })),
+          subtitles: vidlinkSubs, embedUrl: null,
+        };
+      }
+    }
+    dbg("vidlink: empty");
+  } catch (e) {
+    dbg(`vidlink: error ${String(e).slice(0, 80)}`);
+  }
+
   // ── PRIMARY: mzfi / hakunaymatata via non-CF nobar-proxy (movie + TV) ──
   // Owner directive (2026-12-06): hakunaymatata is the MAIN source. The
   // server resolver handles BOTH movies and series (play/v2 crypto session
@@ -239,27 +260,6 @@ async function resolveStreamInner(
     } catch (e) {
       dbg(`mzfi: error ${String(e).slice(0, 80)}`);
     }
-  }
-
-  // ── vidlink.pro fallback via Vercel resolver (TMDB-id, bcdnxw-only) ──
-  let vidlinkSubs: Array<{ language: string; url: string }> = [];
-  try {
-    const vParams = new URLSearchParams({ tmdbId: String(tmdbId), kind, season: String(season), episode: String(episode) });
-    const vRes = await fetch(nobarProxyPath(`/vidlink/resolve?${vParams}`), { signal: AbortSignal.timeout(20000) });
-    if (vRes.ok) {
-      const vData = await vRes.json();
-      vidlinkSubs = (vData.subtitles || []).filter((x: any) => x?.url);
-      if (vData.sources?.length) {
-        dbg(`vidlink: ${vData.sources.length} bcdnxw sources`);
-        return {
-          sources: vData.sources.map((s: any) => ({ ...s, url: nobarProxyPath(`/mp4?url=${encodeURIComponent(s.url)}${s.ref ? `&ref=${s.ref}` : ""}`) })),
-          subtitles: vidlinkSubs, embedUrl: null,
-        };
-      }
-    }
-    dbg("vidlink: empty");
-  } catch (e) {
-    dbg(`vidlink: error ${String(e).slice(0, 80)}`);
   }
 
   // ── lk21 (movie + TV episodes) via Vercel resolver ──

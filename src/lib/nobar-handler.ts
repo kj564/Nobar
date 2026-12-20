@@ -737,7 +737,7 @@ function mzfiNormTitle(s: string): string {
 async function mzfiSearch(
   token: string,
   keyword: string
-): Promise<Array<{ subjectId: string; detailPath: string; title: string; subjectType: number; releaseYear: number; durationSec: number }>> {
+): Promise<Array<{ subjectId: string; detailPath: string; title: string; subjectType: number; releaseYear: number; durationSec: number; releaseTs: number }>> {
   const res = await fetch(`${MZFI_API}/wefeed-h5api-bff/subject/search`, {
     method: "POST",
     headers: { ...MZFI_HEADERS, Authorization: `Bearer ${token}`, "Content-Type": "application/json", Origin: mzfiPlayerOrigin },
@@ -753,6 +753,7 @@ async function mzfiSearch(
     subjectType: Number(i.subjectType || 1),
     releaseYear: Number(String(i.releaseDate || "").slice(0, 4)) || 0,
     durationSec: Number(i.duration) || 0,
+    releaseTs: Date.parse(String(i.releaseDate || "")) || 0,
   }));
 }
 
@@ -851,6 +852,11 @@ async function mzfiResolveInner(opts: {
     // Year + duration verification (search items carry releaseDate and
     // duration seconds). Same-title remakes and unreleased titles must
     // not match a different film: year conflict hard-rejects movies.
+    if (score > 0 && kind === "movie") {
+      // Fake/unreleased entries: future releaseDate or zero duration.
+      if (e.releaseTs > Date.now()) score = 0;
+      else if (!e.durationSec) score = 0;
+    }
     if (score > 0 && kind === "movie" && year && e.releaseYear) {
       if (Math.abs(e.releaseYear - Number(year)) <= 1) score += 40;
       else score = 0;

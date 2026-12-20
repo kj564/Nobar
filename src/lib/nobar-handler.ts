@@ -352,12 +352,15 @@ async function handleMp4(req: Request): Promise<Response> {
   }
   const host = parsed.hostname;
   // Quota guard: only hakunaymatata CDN hosts may flow through Vercel.
-  if (!/^(bcdnxw|bcdn)\.hakunaymatata\.com$/.test(host)) {
+  if (!/^(bcdnxw|bcdn)\.hakunaymatata\.com$/.test(host) && host !== "www.fzmovies.cms" && host !== "fzmovies.cms") {
     return Response.json({ error: "host not allowed" }, { status: 403, headers: CORS });
   }
   const h: Record<string, string> = { Accept: "*/*" };
 
-  if (host.startsWith("bcdnxw.")) {
+  if (host.includes("fzmovies")) {
+    h["User-Agent"] = BROWSER_UA;
+    h["Referer"] = "https://vidlink.pro/";
+  } else if (host.startsWith("bcdnxw.")) {
     h["User-Agent"] = BROWSER_UA;
     h["Referer"] = "https://mzfi.me/";
     h["Origin"] = "https://mzfi.me";
@@ -1062,8 +1065,8 @@ async function vidlinkResolve(tmdbId: string, kind: "movie" | "tv", season: numb
   const qualities = stream?.qualities || {};
   for (const [q, v] of Object.entries<any>(qualities)) {
     const u = typeof v === "string" ? v : v?.url;
-    if (u && u.includes("bcdnxw.")) {
-      sources.push({ quality: `${q}p`, url: u, provider: "vidlink (bcdnxw)", type: "mp4" });
+    if (u && (u.includes("bcdnxw.") || u.includes("fzmovies"))) {
+      sources.push({ quality: `${q}p`, url: u, provider: u.includes("fzmovies") ? "vidlink (fzmovies)" : "vidlink (bcdnxw)", type: "mp4" });
     }
   }
   const subtitles = (stream?.captions || [])

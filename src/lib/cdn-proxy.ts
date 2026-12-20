@@ -252,7 +252,7 @@ async function resolveStreamInner(
       if (vData.sources?.length) {
         dbg(`vidlink: ${vData.sources.length} bcdnxw sources`);
         return {
-          sources: vData.sources.map((s: any) => ({ ...s, url: nobarProxyPath(`/mp4?url=${encodeURIComponent(s.url)}`) })),
+          sources: vData.sources.map((s: any) => ({ ...s, url: nobarProxyPath(`/mp4?url=${encodeURIComponent(s.url)}${s.ref ? `&ref=${s.ref}` : ""}`) })),
           subtitles: vidlinkSubs, embedUrl: null,
         };
       }

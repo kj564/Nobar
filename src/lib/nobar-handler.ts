@@ -357,7 +357,12 @@ async function handleMp4(req: Request): Promise<Response> {
   }
   const h: Record<string, string> = { Accept: "*/*" };
 
-  if (host.includes("fzmovies")) {
+  const refParam = url.searchParams.get("ref");
+  if (refParam === "filmboom") {
+    h["User-Agent"] = BROWSER_UA;
+    h["Referer"] = "https://filmboom.top/";
+    h["Origin"] = "https://filmboom.top";
+  } else if (host.includes("fzmovies")) {
     h["User-Agent"] = BROWSER_UA;
     h["Referer"] = "https://vidlink.pro/";
   } else if (host.startsWith("bcdnxw.")) {
@@ -1066,7 +1071,7 @@ async function vidlinkResolve(tmdbId: string, kind: "movie" | "tv", season: numb
   for (const [q, v] of Object.entries<any>(qualities)) {
     const u = typeof v === "string" ? v : v?.url;
     if (u && u.includes("bcdnxw.")) {
-      sources.push({ quality: `${q}p`, url: u, provider: u.includes("fzmovies") ? "vidlink (fzmovies)" : "vidlink (bcdnxw)", type: "mp4" });
+      sources.push({ quality: `${q}p`, url: u, provider: "vidlink (bcdnxw)", type: "mp4", ref: (v?.headers?.referer || "").includes("filmboom") ? "filmboom" : undefined } as any);
     }
   }
   const subtitles = (stream?.captions || [])

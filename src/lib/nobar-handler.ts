@@ -1292,6 +1292,9 @@ function ytmAuthHeaders(req: Request): Record<string, string> {
   const h: Record<string, string> = {};
   const auth = req.headers.get("authorization");
   if (auth) h["Authorization"] = auth;
+  // Audio elements cannot set headers: short-lived access token via query.
+  const at = new URL(req.url).searchParams.get("at");
+  if (!auth && at) h["Authorization"] = `Bearer ${at}`;
   const ck = req.headers.get("x-ytm-cookie");
   if (ck) h["Cookie"] = ck;
   const au = req.headers.get("x-ytm-authuser");
@@ -1387,7 +1390,8 @@ async function handleYtmStream(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const videoId = url.searchParams.get("videoId") || "";
   if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) return Response.json({ error: "bad videoId" }, { status: 400, headers: CORS });
-  const pipedUrl = await pipedStreamUrl(videoId).catch(() => null);
+  const signedIn = !!(req.headers.get("authorization") || url.searchParams.get("at") || req.headers.get("x-ytm-cookie"));
+  const pipedUrl = signedIn ? null : await pipedStreamUrl(videoId).catch(() => null);
   if (pipedUrl) {
     const range = req.headers.get("range");
     const up = await fetch(pipedUrl, { headers: range ? { Range: range } : {}, signal: AbortSignal.timeout(30000) }).catch(() => null);

@@ -1391,7 +1391,18 @@ async function handleYtmInnertube(req: Request): Promise<Response> {
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(20000),
     });
-    const text = await res.text();
+    let text = await res.text();
+    // Stale token from a previous session must not blank the home shelves:
+    // retry anonymous once on auth refusal.
+    if ((res.status === 401 || res.status === 403) && (req.headers.get("authorization") || req.headers.get("x-ytm-cookie"))) {
+      const retry = await fetch(`https://music.youtube.com/youtubei/v1/${ep}?prettyPrint=false`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "User-Agent": BROWSER_UA, Origin: "https://music.youtube.com", Referer: "https://music.youtube.com/" },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(20000),
+      });
+      if (retry.ok) { text = await retry.text(); return new Response(text, { status: 200, headers: { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" } }); }
+    }
     return new Response(text, { status: res.status, headers: { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" } });
   } catch (e: any) {
     return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });

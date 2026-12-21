@@ -1491,16 +1491,36 @@ async function handleYtmInnertube(req: Request): Promise<Response> {
 // egress is bot-checked for a video, fall back to an Invidious instance
 // proxy (302, bytes never touch Vercel quota), then Piped, then the
 // PO-capped IOS/ANDROID clients as a partial-play last resort.
-// Invidious fallback WITHOUT calling the instance API from Vercel:
-// yt.chocolatemoo53.com 403s datacenter egress on /api/v1/videos but
-// answers 200 to a phone UA, and /latest_version is deterministic
-// from the videoId alone, so Vercel only 302s and the phone talks to
-// the instance directly (verified 21 Dec 2026: itag 140 head+tail
-// ranges 206 audio/mp4 with Safari UA). local=true keeps bytes on
-// the instance proxy instead of an IP-bound googlevideo URL, and
-// zero bytes touch Vercel transfer quota.
-function invidiousStreamResponse(videoId: string): Response {
-  const u = `https://yt.chocolatemoo53.com/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
+// Invidious fallback, ytify-style instance rotation (n-ce/ytify,
+// GPL-3.0, getStreamData.ts): shuffle-probe public instances and
+// 302 the phone to the first whose /latest_version serves itag 140.
+// The instance API is never fetched from Vercel egress (403 there);
+// latest_version is deterministic from the videoId, local=true keeps
+// bytes on the instance proxy, zero Vercel transfer quota. Verified
+// 21 Dec 2026 with Safari UA, Despacito kJQP7kiw5Fk head range 206
+// audio/mp4: yt.chocolatemoo53.com, invi.susurrando.com,
+// eu.yt.chocolatemoo53.com (invidious.f5.si 403, darkness timeout).
+const INVIDIOUS_HOSTS = ["yt.chocolatemoo53.com", "invi.susurrando.com", "eu.yt.chocolatemoo53.com"];
+async function invidiousStreamResponse(videoId: string): Promise<Response> {
+  const hosts = [...INVIDIOUS_HOSTS].sort(() => Math.random() - 0.5);
+  for (const host of hosts) {
+    const u = `https://${host}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
+    try {
+      const probe = await fetch(u, {
+        method: "HEAD",
+        headers: { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1" },
+        redirect: "manual",
+        signal: AbortSignal.timeout(6000),
+      });
+      try { await probe.body?.cancel(); } catch {}
+      if (probe.status === 302 || probe.status === 200 || probe.status === 206) {
+        return new Response(null, { status: 302, headers: { ...CORS, Location: u, "Cache-Control": "no-store" } });
+      }
+    } catch {}
+  }
+  // All probes failed from this egress; still 302 to the first host —
+  // the phone's own IP/UA may pass where Vercel's did not.
+  const u = `https://${INVIDIOUS_HOSTS[0]}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
   return new Response(null, { status: 302, headers: { ...CORS, Location: u, "Cache-Control": "no-store" } });
 }
 // Verified 21 Dec 2026: only ducks.party + private.coffee answered;
@@ -1598,7 +1618,7 @@ async function handleYtmStream(req: Request): Promise<Response> {
       const served = await ytmServePick(req, pick);
       if (served) return served;
     }
-    const inv = invidiousStreamResponse(videoId);
+    const inv = await invidiousStreamResponse(videoId);
     if (inv) return inv;
     const pipedResp = await pipedStreamResponse(req, videoId).catch(() => null);
     if (pipedResp) return pipedResp;

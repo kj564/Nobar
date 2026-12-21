@@ -1364,7 +1364,7 @@ async function handleYtmInnertube(req: Request): Promise<Response> {
 // Primary path is therefore a Piped instance's proxied muxed MP4 (itag 18,
 // H.264+AAC, full file + range verified), Innertube chunk as fallback.
 const PIPED_HOSTS = ["pipedapi.ducks.party", "api.piped.private.coffee", "piped-api.codespace.cz", "pipedapi.darkness.services", "pipedapi.orangenet.cc", "pipedapi.owo.si"];
-const pipedStreamCache = new Map<string, { url: string; expires: number }>();
+const pipedStreamCache = new Map<string, { url: string; expires: number; total?: number }>();
 async function pipedStreamUrl(videoId: string): Promise<string | null> {
   const hit = pipedStreamCache.get(videoId);
   if (hit && hit.expires > Date.now()) return hit.url;
@@ -1394,7 +1394,23 @@ async function handleYtmStream(req: Request): Promise<Response> {
     if (up && (up.ok || up.status === 206)) {
       const h = new Headers({ ...CORS, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
       h.set("Content-Type", up.headers.get("content-type") || "video/mp4");
-      for (const k of ["content-length", "content-range"]) { const v = up.headers.get(k); if (v) h.set(k, v); }
+      const cl = up.headers.get("content-length"); if (cl) h.set("Content-Length", cl);
+      // Piped proxy sends a broken Content-Range (relative end/total);
+      // synthesize a correct one from the requested start + length.
+      if (up.status === 206 && range) {
+        const sm = /^bytes=(\d+)-/.exec(range);
+        const len = Number(cl) || 0;
+        if (sm && len > 0) {
+          const s = Number(sm[1]);
+          let total = pipedStreamCache.get(videoId)?.total || 0;
+          if (!total) {
+            const head = await fetch(pipedUrl, { method: "HEAD", signal: AbortSignal.timeout(15000) }).catch(() => null);
+            total = Number(head?.headers.get("content-length")) || 0;
+            const e = pipedStreamCache.get(videoId); if (e && total) e.total = total;
+          }
+          h.set("Content-Range", `bytes ${s}-${s + len - 1}/${total || "*"}`);
+        }
+      }
       if (req.method === "HEAD") { try { await up.body?.cancel(); } catch {} return new Response(null, { status: up.status, headers: h }); }
       return new Response(up.body, { status: up.status, headers: h });
     }

@@ -1288,7 +1288,7 @@ async function handleHlsSegment(req: Request): Promise<Response> {
 // ─── YTM web (kj-apps/ytm): Innertube proxy ──────────────────────────
 // Tokens/cookies come from the user's browser per-request and are only
 // forwarded; nothing is stored server-side.
-function ytmAuthHeaders(req: Request): Record<string, string> {
+async function ytmAuthHeaders(req: Request, origin: string): Promise<Record<string, string>> {
   const h: Record<string, string> = {};
   const auth = req.headers.get("authorization");
   if (auth) h["Authorization"] = auth;
@@ -1296,15 +1296,53 @@ function ytmAuthHeaders(req: Request): Record<string, string> {
   const at = new URL(req.url).searchParams.get("at");
   if (!auth && at) h["Authorization"] = `Bearer ${at}`;
   const ck = req.headers.get("x-ytm-cookie");
-  if (ck) h["Cookie"] = ck;
+  if (ck) {
+    h["Cookie"] = ck;
+    // Cookie alone does not authenticate Innertube (verified 21 Dec 2026:
+    // fake cookie on IOS player = anonymous result). Web clients need
+    // Authorization: SAPISIDHASH <ts>_<sha1(ts + " " + SAPISID + " " + origin)>
+    // bound to the request origin (ytmusicapi scheme).
+    if (!h["Authorization"]) {
+      const sapisid = /(?:^|;\s*)(?:__Secure-3PAPISID|SAPISID)=([^;]+)/.exec(ck)?.[1];
+      if (sapisid) {
+        const ts = Math.floor(Date.now() / 1000);
+        const digest = await crypto.subtle.digest(
+          "SHA-1",
+          new TextEncoder().encode(`${ts} ${sapisid} ${origin}`)
+        );
+        const hex = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+        h["Authorization"] = `SAPISIDHASH ${ts}_${hex}`;
+        h["X-Origin"] = origin;
+      }
+    }
+  }
   const au = req.headers.get("x-ytm-authuser");
   if (au) h["X-Goog-AuthUser"] = au;
+  else if (ck) h["X-Goog-AuthUser"] = "0";
   return h;
 }
-// Upstream ytm-rs (innertube.rs) plays anonymous via the visionOS client
-// with a visitorData; without visitorData YouTube bot-checks datacenter
-// IPs (LOGIN_REQUIRED, verified 21 Dec 2026) and ANDROID_VR/Piped both
-// died that way. Mirror upstream: VISIONOS first, IOS_PRODUCER fallback.
+function ytmAuthKind(req: Request): { bearer: boolean; cookie: boolean } {
+  return {
+    bearer: !!(req.headers.get("authorization") || new URL(req.url).searchParams.get("at")),
+    cookie: !!req.headers.get("x-ytm-cookie"),
+  };
+}
+// Client ladder, verified live 21 Dec 2026 (VM egress, Despacito
+// kJQP7kiw5Fk; Vercel egress bot-checks most videos for every client):
+//   VISIONOS / IOS_PRODUCER + visitorData → player OK, itag 140 serves
+//     the FULL file (range tail 200). Without visitorData VISIONOS is
+//     LOGIN_REQUIRED bot-check even from a clean IP.
+//   IOS / ANDROID / ANDROID_VR → player OK but googlevideo is PO-token
+//     capped: ranges past ~1MiB and full-file fetches 403, so a song
+//     dies mid-play. Last resort only, after Piped/Invidious.
+//   ANDROID_MUSIC / IOS_MUSIC → LOGIN_REQUIRED "Please sign in"
+//     anonymous; native clients for the OAuth Bearer path (invalid
+//     Bearer → HTTP 401, proving the header is forwarded). Full-file
+//     behaviour with a real token is unproven (no account tested).
+//   WEB_REMIX / TVHTML5 / MWEB → UNPLAYABLE "page needs to be reloaded"
+//     (PO token / attestation required); WEB → OK but SABR-only, no
+//     direct URLs. None usable anonymous without a bgutil-style PO
+//     token provider sidecar, which Vercel serverless cannot host.
 const YTM_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 let visitorCache: { vd: string; expires: number } | null = null;
 async function visitorData(force = false): Promise<string> {
@@ -1317,47 +1355,81 @@ async function visitorData(force = false): Promise<string> {
     return vd;
   } catch { return visitorCache?.vd || ""; }
 }
-// Verified 21 Dec 2026: VISIONOS/IOS_PRODUCER bot-checked on many videos
-// from datacenter egress, plain IOS/ANDROID clients pass with itag 140.
-const YTM_CLIENTS = [
-  { name: "IOS", id: "5", version: "20.10.4", ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", model: "iPhone16,2", os: "iPhone", osVersion: "18.3.2.22D82", make: "Apple" },
-  { name: "ANDROID", id: "3", version: "20.10.38", ua: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip", model: "Pixel 8", os: "Android", osVersion: "14", make: "Google" },
-  { name: "VISIONOS", id: "101", version: "1.02", ua: YTM_UA, model: "RealityDevice17,1", os: "visionOS", osVersion: "26.5.23O471", make: "Apple" },
-  { name: "IOS_PRODUCER", id: "92", version: "0.147.945", ua: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", model: "iPhone16,2", os: "iPhone", osVersion: "18.3.2.22D82", make: "Apple" },
+interface YtmClient { name: string; id: string; version: string; ua: string; host: string; model: string; os: string; osVersion: string; make: string }
+const YTM_CLIENTS_FULL: YtmClient[] = [
+  { name: "VISIONOS", id: "101", version: "1.02", ua: YTM_UA, host: "www", model: "RealityDevice17,1", os: "visionOS", osVersion: "26.5.23O471", make: "Apple" },
+  { name: "IOS_PRODUCER", id: "92", version: "0.147.945", ua: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", host: "www", model: "iPhone16,2", os: "iPhone", osVersion: "18.3.2.22D82", make: "Apple" },
 ];
-async function ytmPlayer(videoId: string, req: Request, signedIn: boolean): Promise<any> {
+const YTM_CLIENTS_MUSIC: YtmClient[] = [
+  { name: "ANDROID_MUSIC", id: "21", version: "7.27.52", ua: "com.google.android.apps.youtube.music/7.27.52 (Linux; U; Android 14) gzip", host: "music", model: "Pixel 8", os: "Android", osVersion: "14", make: "Google" },
+  { name: "IOS_MUSIC", id: "26", version: "7.27.1", ua: "com.google.ios.youtubemusic/7.27.1 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", host: "music", model: "iPhone16,2", os: "iPhone", osVersion: "18.3.2.22D82", make: "Apple" },
+];
+const YTM_CLIENTS_CAPPED: YtmClient[] = [
+  { name: "IOS", id: "5", version: "20.10.4", ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", host: "www", model: "iPhone16,2", os: "iPhone", osVersion: "18.3.2.22D82", make: "Apple" },
+  { name: "ANDROID", id: "3", version: "20.10.38", ua: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip", host: "www", model: "Pixel 8", os: "Android", osVersion: "14", make: "Google" },
+];
+function ytmPlayable(data: any): boolean {
+  return data?.playabilityStatus?.status === "OK" &&
+    !!data?.streamingData?.adaptiveFormats?.some((f: any) => f.url);
+}
+async function ytmPlayer(videoId: string, req: Request, signedIn: boolean, clients: YtmClient[]): Promise<any> {
   let last: any = null;
-  for (const c of YTM_CLIENTS) {
+  for (const c of clients) {
+    const origin = `https://${c.host}.youtube.com`;
+    let retryVd = "";
     for (let attempt = 0; attempt < 2; attempt++) {
-      const vd = await visitorData(attempt > 0);
+      const vd = retryVd || (await visitorData());
       const body = {
         context: { client: { clientName: c.name, clientVersion: c.version, deviceMake: c.make, deviceModel: c.model, userAgent: c.ua, osName: c.os, osVersion: c.osVersion, hl: "en", gl: "US", visitorData: vd } },
         videoId, contentCheckOk: true, racyCheckOk: true,
       };
       try {
-        const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+        const res = await fetch(`${origin}/youtubei/v1/player?prettyPrint=false`, {
           method: "POST",
-          headers: { "Content-Type": "application/json", "User-Agent": c.ua, "X-YouTube-Client-Name": c.id, "X-YouTube-Client-Version": c.version, "X-Goog-Visitor-Id": vd, Origin: "https://www.youtube.com", ...(signedIn ? ytmAuthHeaders(req) : {}) },
+          headers: { "Content-Type": "application/json", "User-Agent": c.ua, "X-YouTube-Client-Name": c.id, "X-YouTube-Client-Version": c.version, "X-Goog-Visitor-Id": vd, Origin: origin, ...(signedIn ? await ytmAuthHeaders(req, origin) : {}) },
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(20000),
         });
         const data: any = await res.json().catch(() => null);
-        if (data?.playabilityStatus?.status === "OK" && data?.streamingData?.adaptiveFormats?.some((f: any) => f.url)) return data;
-        last = data;
-        // Bot-check: refresh visitorData once, then next client.
-        if (data?.playabilityStatus?.status !== "LOGIN_REQUIRED") break;
-      } catch (e) { last = last || { playabilityStatus: { status: "ERROR", reason: String((e as any)?.message || e) } }; break; }
+        if (data) { data._via = c.name; data._signedIn = signedIn; }
+        if (ytmPlayable(data)) return data;
+        last = data || last;
+        // Bot-check: retry once with the fresh visitorData YouTube put
+        // in this very response (no homepage refetch), then next client.
+        const fresh = data?.responseContext?.visitorData || "";
+        if (data?.playabilityStatus?.status === "LOGIN_REQUIRED" && attempt === 0 && fresh && fresh !== vd) {
+          retryVd = fresh;
+          continue;
+        }
+        break;
+      } catch (e) { last = last || { playabilityStatus: { status: "ERROR", reason: String((e as any)?.message || e) }, _via: c.name, _signedIn: signedIn }; break; }
     }
   }
   return last;
+}
+// Signed-in first (music clients for Bearer, full clients for cookie),
+// then anonymous. A stale/invalid token must not blank playback: the
+// old `ytmPlayer(signed) || ytmPlayer(anon)` never fell back because a
+// failed player response is a truthy object.
+async function ytmPlayerBest(videoId: string, req: Request): Promise<any> {
+  const kind = ytmAuthKind(req);
+  let signed: any = null;
+  if (kind.bearer) {
+    signed = await ytmPlayer(videoId, req, true, [...YTM_CLIENTS_MUSIC, ...YTM_CLIENTS_FULL]);
+    if (ytmPlayable(signed)) return signed;
+  } else if (kind.cookie) {
+    signed = await ytmPlayer(videoId, req, true, YTM_CLIENTS_FULL);
+    if (ytmPlayable(signed)) return signed;
+  }
+  const anon = await ytmPlayer(videoId, req, false, YTM_CLIENTS_FULL);
+  return ytmPlayable(anon) ? anon : (anon || signed);
 }
 async function handleYtmPlayer(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const videoId = url.searchParams.get("videoId") || "";
   if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) return Response.json({ error: "bad videoId" }, { status: 400, headers: CORS });
   try {
-    const signedIn = !!(req.headers.get("authorization") || url.searchParams.get("at") || req.headers.get("x-ytm-cookie"));
-    const data: any = await ytmPlayer(videoId, req, signedIn) || await ytmPlayer(videoId, req, false);
+    const data: any = await ytmPlayerBest(videoId, req);
     const sd = data?.streamingData || {};
     const audio = (sd.adaptiveFormats || []).filter((f: any) => f.mimeType?.startsWith("audio/") && f.url)
       .map((f: any) => ({ url: f.url, mimeType: f.mimeType, bitrate: f.bitrate || 0, itag: f.itag }));
@@ -1365,6 +1437,9 @@ async function handleYtmPlayer(req: Request): Promise<Response> {
     return Response.json({
       status: data?.playabilityStatus?.status || "UNKNOWN",
       reason: data?.playabilityStatus?.reason || null,
+      via: data?._via || null,
+      signedIn: !!data?._signedIn,
+      auth: ytmAuthKind(req),
       title: data?.videoDetails?.title || null,
       author: data?.videoDetails?.author || null,
       lengthSeconds: Number(data?.videoDetails?.lengthSeconds) || 0,
@@ -1387,7 +1462,7 @@ async function handleYtmInnertube(req: Request): Promise<Response> {
   try {
     const res = await fetch(`https://music.youtube.com/youtubei/v1/${ep}?prettyPrint=false`, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "User-Agent": BROWSER_UA, Origin: "https://music.youtube.com", Referer: "https://music.youtube.com/", ...ytmAuthHeaders(req) },
+      headers: { "Content-Type": "application/json", "User-Agent": BROWSER_UA, Origin: "https://music.youtube.com", Referer: "https://music.youtube.com/", ...(await ytmAuthHeaders(req, "https://music.youtube.com")) },
       body: JSON.stringify(payload),
       signal: AbortSignal.timeout(20000),
     });
@@ -1411,78 +1486,154 @@ async function handleYtmInnertube(req: Request): Promise<Response> {
 
 // googlevideo URLs are bound to the resolver egress IP, so phones get 403
 // playing them directly; proxy itag 140 (AAC/mp4a, Safari-safe; opus 251
-// is not playable in iOS Safari) with Range passthrough.
-// BUT ANDROID_VR googlevideo without a PO token only serves the first
-// ~1MiB (verified live 21 Dec 2026: bounded range 0-1048575 OK, any later
-// chunk/full/open-ended 403) -> browsers die with MEDIA_ERR_SRC_NOT_SUPPORTED.
-// Primary path is therefore a Piped instance's proxied muxed MP4 (itag 18,
-// H.264+AAC, full file + range verified), Innertube chunk as fallback.
+// is not playable in iOS Safari) with Range passthrough. Full-file
+// clients first (VISIONOS/IOS_PRODUCER, see ladder above); when Vercel
+// egress is bot-checked for a video, fall back to an Invidious instance
+// proxy (302, bytes never touch Vercel quota), then Piped, then the
+// PO-capped IOS/ANDROID clients as a partial-play last resort.
+const INVIDIOUS_HOSTS = ["yt.chocolatemoo53.com"];
+const invidiousStreamCache = new Map<string, { url: string; expires: number }>();
+async function invidiousStreamUrl(videoId: string): Promise<string | null> {
+  const hit = invidiousStreamCache.get(videoId);
+  if (hit && hit.expires > Date.now()) return hit.url;
+  for (const host of INVIDIOUS_HOSTS) {
+    try {
+      // local=true: itag 140 URL is proxied by the instance itself
+      // (verified 21 Dec 2026: head+tail ranges 206 with correct
+      // Content-Range for videos bot-checked from Vercel egress; the
+      // direct googlevideo URL tail-403s). Other listed instances had
+      // the API disabled (403) that day.
+      const r = await fetch(`https://${host}/api/v1/videos/${videoId}?local=true`, { signal: AbortSignal.timeout(10000) });
+      if (!r.ok) continue;
+      const d: any = await r.json().catch(() => null);
+      const f = (d?.adaptiveFormats || []).find((x: any) => String(x.itag) === "140" && x.url);
+      if (!f) continue;
+      const u = f.url.startsWith("/") ? `https://${host}${f.url}` : f.url;
+      if (!/^https:\/\/([a-z0-9-]+\.)*chocolatemoo53\.com\//.test(u)) continue;
+      invidiousStreamCache.set(videoId, { url: u, expires: Date.now() + 30 * 60 * 1000 });
+      return u;
+    } catch {}
+  }
+  return null;
+}
+async function invidiousStreamResponse(videoId: string): Promise<Response | null> {
+  const u = await invidiousStreamUrl(videoId).catch(() => null);
+  if (!u) return null;
+  // Redirect, don't proxy: the instance serves Range to the phone
+  // directly, so audio bytes stay off Vercel's transfer quota.
+  return new Response(null, { status: 302, headers: { ...CORS, Location: u, "Cache-Control": "no-store" } });
+}
+// Verified 21 Dec 2026: only ducks.party + private.coffee answered;
+// audioStreams is now empty (muxed only) and most videos bot-check
+// (SignInConfirmNotBotException). Keep the dead hosts last with a
+// short timeout, raced in parallel so fallback latency stays bounded.
 const PIPED_HOSTS = ["pipedapi.ducks.party", "api.piped.private.coffee", "piped-api.codespace.cz", "pipedapi.darkness.services", "pipedapi.orangenet.cc", "pipedapi.owo.si"];
 const pipedStreamCache = new Map<string, { url: string; expires: number; total?: number }>();
 async function pipedStreamUrl(videoId: string): Promise<string | null> {
   const hit = pipedStreamCache.get(videoId);
   if (hit && hit.expires > Date.now()) return hit.url;
-  for (const host of PIPED_HOSTS) {
-    try {
-      const r = await fetch(`https://${host}/streams/${videoId}`, { signal: AbortSignal.timeout(12000) });
-      if (!r.ok) continue;
-      const d: any = await r.json().catch(() => null);
-      const audio = (d?.audioStreams || []).filter((s: any) => s.url && (s.mimeType || "").includes("mp4"))
-        .sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-      const muxed = (d?.videoStreams || []).filter((s: any) => s.url && (s.mimeType || "").includes("mp4") && !s.videoOnly)
-        .sort((a: any, b: any) => (a.bitrate || 0) - (b.bitrate || 0))[0];
-      const pick = audio || muxed;
-      if (pick?.url) { pipedStreamCache.set(videoId, { url: pick.url, expires: Date.now() + 30 * 60 * 1000 }); return pick.url; }
-    } catch {}
-  }
-  return null;
+  const attempt = async (host: string): Promise<string> => {
+    const r = await fetch(`https://${host}/streams/${videoId}`, { signal: AbortSignal.timeout(7000) });
+    if (!r.ok) throw new Error(`piped ${host} HTTP ${r.status}`);
+    const d: any = await r.json().catch(() => null);
+    const audio = (d?.audioStreams || []).filter((s: any) => s.url && (s.mimeType || "").includes("mp4"))
+      .sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+    // Exclude LBRY/Odysee entries: smallest-bitrate sort used to pick
+    // them, their HEAD 401s with Content-Length 45, and the handler
+    // then emitted Content-Range "bytes 0-1023/45" → Safari error.
+    const muxed = (d?.videoStreams || []).filter((s: any) =>
+      s.url && (s.mimeType || "").includes("mp4") && !s.videoOnly &&
+      !/lbry/i.test(String(s.quality || "")) && !String(s.url).includes("odycdn.com"))
+      .sort((a: any, b: any) => (parseInt(a.quality) || 9999) - (parseInt(b.quality) || 9999))[0];
+    const pick = audio || muxed;
+    if (!pick?.url) throw new Error(`piped ${host} no stream`);
+    return pick.url;
+  };
+  try {
+    const url = await Promise.any(PIPED_HOSTS.map(attempt));
+    pipedStreamCache.set(videoId, { url, expires: Date.now() + 30 * 60 * 1000 });
+    return url;
+  } catch { return null; }
 }
+function ytmPickAudio(data: any): any | null {
+  const fmts = (data?.streamingData?.adaptiveFormats || []).filter((f: any) => f.url);
+  return fmts.find((f: any) => f.itag === 140) || fmts.find((f: any) => f.itag === 139)
+    || fmts.filter((f: any) => f.mimeType?.startsWith("audio/mp4")).sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0]
+    || null;
+}
+async function ytmServePick(req: Request, pick: any): Promise<Response | null> {
+  // googlevideo 403s requests with no Range or an open-ended Range
+  // (bytes=0-), which is exactly what iOS Safari sends after its
+  // bytes=0-1 probe -> 502 JSON -> MEDIA_ERR_SRC_NOT_SUPPORTED (code 4).
+  // Always ask upstream for a bounded range and answer 206 chunks;
+  // Safari then walks the file with sequential range requests.
+  const total = Number(pick.contentLength) || 0;
+  const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.get("range") || "");
+  const start = m ? Number(m[1]) : 0;
+  const CHUNK = 1024 * 1024;
+  let end = Math.min(m && m[2] ? Number(m[2]) : start + CHUNK - 1, start + CHUNK - 1);
+  if (total > 0) end = Math.min(end, total - 1);
+  if (end < start) return new Response(null, { status: 416, headers: { ...CORS, "Content-Range": `bytes */${total || "*"}` } });
+  // Range header only works for early offsets; googlevideo wants the
+  // range as a URL query param for later chunks (yt-dlp style).
+  const sep = pick.url.includes("?") ? "&" : "?";
+  // From the start, try the whole file in one upstream fetch (range
+  // param, not header); fall back to a 1MiB chunk if googlevideo 403s.
+  let up: Response | null = null;
+  let servedEnd = end;
+  if (start === 0 && total > 0 && (!m || !m[2])) {
+    const full = await fetch(`${pick.url}${sep}range=0-${total - 1}`, { signal: AbortSignal.timeout(30000) }).catch(() => null);
+    if (full?.ok) { up = full; servedEnd = total - 1; }
+  }
+  if (!up) up = await fetch(`${pick.url}${sep}range=${start}-${end}`, { signal: AbortSignal.timeout(30000) }).catch(() => null);
+  if (!up || !up.ok) return null; // caller falls through to next source
+  const h = new Headers({ ...CORS, "Content-Type": "audio/mp4", "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
+  const len = Number(up.headers.get("content-length")) || (servedEnd - start + 1);
+  h.set("Content-Length", String(len));
+  h.set("Content-Range", `bytes ${start}-${start + len - 1}/${total || "*"}`);
+  if (req.method === "HEAD") { try { await up.body?.cancel(); } catch {} return new Response(null, { status: 206, headers: h }); }
+  return new Response(up.body, { status: 206, headers: h });
+}
+// Anonymous pick cache: Safari walks a song in 1MiB Range chunks and
+// every chunk used to re-run the whole player ladder, multiplying
+// bot-check pressure on the egress IP. Signed picks are not cached.
+const ytmPickCache = new Map<string, { pick: any; expires: number }>();
 async function handleYtmStream(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const videoId = url.searchParams.get("videoId") || "";
   if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) return Response.json({ error: "bad videoId" }, { status: 400, headers: CORS });
-  const signedIn = !!(req.headers.get("authorization") || url.searchParams.get("at") || req.headers.get("x-ytm-cookie"));
   try {
-    const data: any = await ytmPlayer(videoId, req, signedIn) || await ytmPlayer(videoId, req, false);
-    const fmts = (data?.streamingData?.adaptiveFormats || []).filter((f: any) => f.url);
-    const pick = fmts.find((f: any) => f.itag === 140) || fmts.find((f: any) => f.itag === 139)
-      || fmts.filter((f: any) => f.mimeType?.startsWith("audio/mp4")).sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+    const kind = ytmAuthKind(req);
+    const cached = !kind.bearer && !kind.cookie ? ytmPickCache.get(videoId) : undefined;
+    let data: any = null;
+    let pick: any = cached && cached.expires > Date.now() ? cached.pick : null;
     if (!pick) {
-      const pipedResp = await pipedStreamResponse(req, videoId).catch(() => null);
-      if (pipedResp) return pipedResp;
-      return Response.json({ error: data?.playabilityStatus?.reason || "no stream" }, { status: 502, headers: CORS });
+      data = await ytmPlayerBest(videoId, req);
+      pick = ytmPickAudio(data);
+      if (pick && !kind.bearer && !kind.cookie) {
+        ytmPickCache.set(videoId, { pick, expires: Date.now() + 30 * 60 * 1000 });
+      }
     }
-    // googlevideo 403s requests with no Range or an open-ended Range
-    // (bytes=0-), which is exactly what iOS Safari sends after its
-    // bytes=0-1 probe -> 502 JSON -> MEDIA_ERR_SRC_NOT_SUPPORTED (code 4).
-    // Always ask upstream for a bounded range and answer 206 chunks;
-    // Safari then walks the file with sequential range requests.
-    const total = Number(pick.contentLength) || 0;
-    const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.get("range") || "");
-    const start = m ? Number(m[1]) : 0;
-    const CHUNK = 1024 * 1024; // googlevideo 403s bounded ranges over ~1MiB too
-    let end = Math.min(m && m[2] ? Number(m[2]) : start + CHUNK - 1, start + CHUNK - 1);
-    if (total > 0) end = Math.min(end, total - 1);
-    if (end < start) return new Response(null, { status: 416, headers: { ...CORS, "Content-Range": `bytes */${total || "*"}` } });
-    // Range header only works for early offsets; googlevideo wants the
-    // range as a URL query param for later chunks (yt-dlp style).
-    const sep = pick.url.includes("?") ? "&" : "?";
-    // From the start, try the whole file in one upstream fetch (range
-    // param, not header); fall back to a 1MiB chunk if googlevideo 403s.
-    let up: Response | null = null;
-    let servedEnd = end;
-    if (start === 0 && total > 0 && (!m || !m[2])) {
-      const full = await fetch(`${pick.url}${sep}range=0-${total - 1}`, { signal: AbortSignal.timeout(30000) }).catch(() => null);
-      if (full?.ok) { up = full; servedEnd = total - 1; }
+    if (pick) {
+      const served = await ytmServePick(req, pick);
+      if (served) return served;
     }
-    if (!up) up = await fetch(`${pick.url}${sep}range=${start}-${end}`, { signal: AbortSignal.timeout(30000) });
-    if (!up.ok) return Response.json({ error: `upstream ${up.status}` }, { status: 502, headers: CORS });
-    const h = new Headers({ ...CORS, "Content-Type": "audio/mp4", "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
-    const len = Number(up.headers.get("content-length")) || (servedEnd - start + 1);
-    h.set("Content-Length", String(len));
-    h.set("Content-Range", `bytes ${start}-${start + len - 1}/${total || "*"}`);
-    if (req.method === "HEAD") { try { await up.body?.cancel(); } catch {} return new Response(null, { status: 206, headers: h }); }
-    return new Response(up.body, { status: 206, headers: h });
+    const inv = await invidiousStreamResponse(videoId).catch(() => null);
+    if (inv) return inv;
+    const pipedResp = await pipedStreamResponse(req, videoId).catch(() => null);
+    if (pipedResp) return pipedResp;
+    if (!pick) {
+      // PO-capped clients last: partial play beats nothing, but only
+      // after every full-file source above has failed.
+      const capped: any = await ytmPlayer(videoId, req, false, YTM_CLIENTS_CAPPED);
+      const cappedPick = ytmPickAudio(capped);
+      if (cappedPick) {
+        const served = await ytmServePick(req, cappedPick);
+        if (served) return served;
+      }
+    }
+    if (cached) ytmPickCache.delete(videoId);
+    return Response.json({ error: data?.playabilityStatus?.reason || "no stream" }, { status: 502, headers: CORS });
   } catch (e: any) {
     return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
   }
@@ -1499,18 +1650,20 @@ async function pipedStreamResponse(req: Request, videoId: string): Promise<Respo
       const cl = up.headers.get("content-length"); if (cl) h.set("Content-Length", cl);
       // Piped proxy sends a broken Content-Range (relative end/total);
       // synthesize a correct one from the requested start + length.
+      // Only trust a total that is actually larger than the chunk:
+      // a failed HEAD once supplied total=45 for a 1024-byte chunk.
       if (up.status === 206 && range) {
         const sm = /^bytes=(\d+)-/.exec(range);
         const len = Number(cl) || 0;
         if (sm && len > 0) {
           const s = Number(sm[1]);
           let total = pipedStreamCache.get(videoId)?.total || 0;
-          if (!total) {
+          if (!(total > s + len - 1)) {
             const head = await fetch(pipedUrl, { method: "HEAD", signal: AbortSignal.timeout(15000) }).catch(() => null);
-            total = Number(head?.headers.get("content-length")) || 0;
-            const e = pipedStreamCache.get(videoId); if (e && total) e.total = total;
+            total = head?.ok ? Number(head.headers.get("content-length")) || 0 : 0;
+            const e = pipedStreamCache.get(videoId); if (e && total > s + len - 1) e.total = total;
           }
-          h.set("Content-Range", `bytes ${s}-${s + len - 1}/${total || "*"}`);
+          h.set("Content-Range", `bytes ${s}-${s + len - 1}/${total > s + len - 1 ? total : "*"}`);
         }
       }
       if (req.method === "HEAD") { try { await up.body?.cancel(); } catch {} return new Response(null, { status: up.status, headers: h }); }

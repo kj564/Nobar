@@ -1491,36 +1491,16 @@ async function handleYtmInnertube(req: Request): Promise<Response> {
 // egress is bot-checked for a video, fall back to an Invidious instance
 // proxy (302, bytes never touch Vercel quota), then Piped, then the
 // PO-capped IOS/ANDROID clients as a partial-play last resort.
-const INVIDIOUS_HOSTS = ["yt.chocolatemoo53.com"];
-const invidiousStreamCache = new Map<string, { url: string; expires: number }>();
-async function invidiousStreamUrl(videoId: string): Promise<string | null> {
-  const hit = invidiousStreamCache.get(videoId);
-  if (hit && hit.expires > Date.now()) return hit.url;
-  for (const host of INVIDIOUS_HOSTS) {
-    try {
-      // local=true: itag 140 URL is proxied by the instance itself
-      // (verified 21 Dec 2026: head+tail ranges 206 with correct
-      // Content-Range for videos bot-checked from Vercel egress; the
-      // direct googlevideo URL tail-403s). Other listed instances had
-      // the API disabled (403) that day.
-      const r = await fetch(`https://${host}/api/v1/videos/${videoId}?local=true`, { signal: AbortSignal.timeout(10000) });
-      if (!r.ok) continue;
-      const d: any = await r.json().catch(() => null);
-      const f = (d?.adaptiveFormats || []).find((x: any) => String(x.itag) === "140" && x.url);
-      if (!f) continue;
-      const u = f.url.startsWith("/") ? `https://${host}${f.url}` : f.url;
-      if (!/^https:\/\/([a-z0-9-]+\.)*chocolatemoo53\.com\//.test(u)) continue;
-      invidiousStreamCache.set(videoId, { url: u, expires: Date.now() + 30 * 60 * 1000 });
-      return u;
-    } catch {}
-  }
-  return null;
-}
-async function invidiousStreamResponse(videoId: string): Promise<Response | null> {
-  const u = await invidiousStreamUrl(videoId).catch(() => null);
-  if (!u) return null;
-  // Redirect, don't proxy: the instance serves Range to the phone
-  // directly, so audio bytes stay off Vercel's transfer quota.
+// Invidious fallback WITHOUT calling the instance API from Vercel:
+// yt.chocolatemoo53.com 403s datacenter egress on /api/v1/videos but
+// answers 200 to a phone UA, and /latest_version is deterministic
+// from the videoId alone, so Vercel only 302s and the phone talks to
+// the instance directly (verified 21 Dec 2026: itag 140 head+tail
+// ranges 206 audio/mp4 with Safari UA). local=true keeps bytes on
+// the instance proxy instead of an IP-bound googlevideo URL, and
+// zero bytes touch Vercel transfer quota.
+function invidiousStreamResponse(videoId: string): Response {
+  const u = `https://yt.chocolatemoo53.com/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
   return new Response(null, { status: 302, headers: { ...CORS, Location: u, "Cache-Control": "no-store" } });
 }
 // Verified 21 Dec 2026: only ducks.party + private.coffee answered;
@@ -1618,7 +1598,7 @@ async function handleYtmStream(req: Request): Promise<Response> {
       const served = await ytmServePick(req, pick);
       if (served) return served;
     }
-    const inv = await invidiousStreamResponse(videoId).catch(() => null);
+    const inv = invidiousStreamResponse(videoId);
     if (inv) return inv;
     const pipedResp = await pipedStreamResponse(req, videoId).catch(() => null);
     if (pipedResp) return pipedResp;

@@ -1317,9 +1317,13 @@ async function visitorData(force = false): Promise<string> {
     return vd;
   } catch { return visitorCache?.vd || ""; }
 }
+// Verified 21 Dec 2026: VISIONOS/IOS_PRODUCER bot-checked on many videos
+// from datacenter egress, plain IOS/ANDROID clients pass with itag 140.
 const YTM_CLIENTS = [
-  { name: "VISIONOS", id: "101", version: "1.02", ua: YTM_UA, model: "RealityDevice17,1", os: "visionOS", osVersion: "26.5.23O471" },
-  { name: "IOS_PRODUCER", id: "92", version: "0.147.945", ua: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", model: "iPhone16,2", os: "iPhone", osVersion: "18.3.2.22D82" },
+  { name: "IOS", id: "5", version: "20.10.4", ua: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", model: "iPhone16,2", os: "iPhone", osVersion: "18.3.2.22D82", make: "Apple" },
+  { name: "ANDROID", id: "3", version: "20.10.38", ua: "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip", model: "Pixel 8", os: "Android", osVersion: "14", make: "Google" },
+  { name: "VISIONOS", id: "101", version: "1.02", ua: YTM_UA, model: "RealityDevice17,1", os: "visionOS", osVersion: "26.5.23O471", make: "Apple" },
+  { name: "IOS_PRODUCER", id: "92", version: "0.147.945", ua: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", model: "iPhone16,2", os: "iPhone", osVersion: "18.3.2.22D82", make: "Apple" },
 ];
 async function ytmPlayer(videoId: string, req: Request, signedIn: boolean): Promise<any> {
   let last: any = null;
@@ -1327,7 +1331,7 @@ async function ytmPlayer(videoId: string, req: Request, signedIn: boolean): Prom
     for (let attempt = 0; attempt < 2; attempt++) {
       const vd = await visitorData(attempt > 0);
       const body = {
-        context: { client: { clientName: c.name, clientVersion: c.version, deviceMake: "Apple", deviceModel: c.model, userAgent: c.ua, osName: c.os, osVersion: c.osVersion, hl: "en", gl: "US", visitorData: vd } },
+        context: { client: { clientName: c.name, clientVersion: c.version, deviceMake: c.make, deviceModel: c.model, userAgent: c.ua, osName: c.os, osVersion: c.osVersion, hl: "en", gl: "US", visitorData: vd } },
         videoId, contentCheckOk: true, racyCheckOk: true,
       };
       try {

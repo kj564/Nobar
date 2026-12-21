@@ -62,9 +62,16 @@ export default async function handler(
   for (const [k, v] of Object.entries(req.headers)) {
     if (typeof v === "string") headers.set(k, v);
   }
+  let body: string | undefined;
+  if (req.method === "POST") {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    body = Buffer.concat(chunks).toString("utf8") || undefined;
+  }
   const inner = new Request(`https://resolver.internal${path}${url.search}`, {
     method: req.method || "GET",
     headers,
+    body,
   });
   const out = await handle(inner);
 

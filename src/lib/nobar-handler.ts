@@ -58,8 +58,8 @@ const PUTARIN_BIZ = "https://putarin.biz";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-  "Access-Control-Allow-Headers": "Range, Content-Type",
+  "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
+  "Access-Control-Allow-Headers": "Range, Content-Type, Authorization, X-YTM-Cookie, X-YTM-AuthUser",
   "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, Content-Type",
 };
 
@@ -1215,6 +1215,8 @@ export async function handle(req: Request): Promise<Response> {
   if (path === "/hls/segment" || path === "/hls/segment/") return handleHlsSegment(req);
 
   if (path === "/subtitle" || path === "/subtitle/") return handleSubtitle(req);
+  if (path === "/ytm/player" || path === "/ytm/player/") return handleYtmPlayer(req);
+  if (path === "/ytm/innertube" || path === "/ytm/innertube/") return handleYtmInnertube(req);
 
   return Response.json(
     {
@@ -1277,6 +1279,76 @@ async function handleHlsSegment(req: Request): Promise<Response> {
       const v = res.headers.get(k); if (v) headers[k] = v;
     }
     return new Response(res.body, { status: res.status, headers });
+  } catch (e: any) {
+    return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
+  }
+}
+
+// ─── YTM web (kj-apps/ytm): Innertube proxy ──────────────────────────
+// Tokens/cookies come from the user's browser per-request and are only
+// forwarded; nothing is stored server-side.
+function ytmAuthHeaders(req: Request): Record<string, string> {
+  const h: Record<string, string> = {};
+  const auth = req.headers.get("authorization");
+  if (auth) h["Authorization"] = auth;
+  const ck = req.headers.get("x-ytm-cookie");
+  if (ck) h["Cookie"] = ck;
+  const au = req.headers.get("x-ytm-authuser");
+  if (au) h["X-Goog-AuthUser"] = au;
+  return h;
+}
+async function handleYtmPlayer(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  const videoId = url.searchParams.get("videoId") || "";
+  if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) return Response.json({ error: "bad videoId" }, { status: 400, headers: CORS });
+  const body = {
+    context: { client: { clientName: "ANDROID_VR", clientVersion: "1.65.10", deviceMake: "Oculus", deviceModel: "Quest 3", androidSdkVersion: 32, osName: "Android", osVersion: "12L", hl: "id", gl: "ID" } },
+    videoId,
+    playbackContext: { contentPlaybackContext: { html5Preference: "HTML5_PREF_WANTS" } },
+  };
+  try {
+    const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", ...ytmAuthHeaders(req) },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data: any = await res.json().catch(() => null);
+    const sd = data?.streamingData || {};
+    const audio = (sd.adaptiveFormats || []).filter((f: any) => f.mimeType?.startsWith("audio/") && f.url)
+      .map((f: any) => ({ url: f.url, mimeType: f.mimeType, bitrate: f.bitrate || 0, itag: f.itag }));
+    const muxed = (sd.formats || []).filter((f: any) => f.url).map((f: any) => ({ url: f.url, mimeType: f.mimeType, bitrate: f.bitrate || 0, itag: f.itag }));
+    return Response.json({
+      status: data?.playabilityStatus?.status || "UNKNOWN",
+      reason: data?.playabilityStatus?.reason || null,
+      title: data?.videoDetails?.title || null,
+      author: data?.videoDetails?.author || null,
+      lengthSeconds: Number(data?.videoDetails?.lengthSeconds) || 0,
+      audio, muxed,
+    }, { headers: { ...CORS, "Cache-Control": "no-store" } });
+  } catch (e: any) {
+    return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
+  }
+}
+async function handleYtmInnertube(req: Request): Promise<Response> {
+  // Generic WEB_REMIX browse/search/next proxy for logged-in library.
+  const url = new URL(req.url);
+  const ep = url.searchParams.get("ep") || "";
+  if (!["browse", "search", "next", "guide", "account/account_menu"].includes(ep)) {
+    return Response.json({ error: "bad ep" }, { status: 400, headers: CORS });
+  }
+  let payload: any = {};
+  try { payload = await req.json(); } catch {}
+  payload.context = payload.context || { client: { clientName: "WEB_REMIX", clientVersion: "1.20241202.01.00", hl: "id", gl: "ID" } };
+  try {
+    const res = await fetch(`https://music.youtube.com/youtubei/v1/${ep}?prettyPrint=false`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": BROWSER_UA, Origin: "https://music.youtube.com", Referer: "https://music.youtube.com/", ...ytmAuthHeaders(req) },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(20000),
+    });
+    const text = await res.text();
+    return new Response(text, { status: res.status, headers: { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" } });
   } catch (e: any) {
     return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
   }

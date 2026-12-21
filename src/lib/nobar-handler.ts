@@ -1379,12 +1379,24 @@ async function handleYtmStream(req: Request): Promise<Response> {
     const pick = fmts.find((f: any) => f.itag === 140) || fmts.find((f: any) => f.itag === 139)
       || fmts.filter((f: any) => f.mimeType?.startsWith("audio/mp4")).sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0];
     if (!pick) return Response.json({ error: data?.playabilityStatus?.reason || "no stream" }, { status: 502, headers: CORS });
-    const range = req.headers.get("range");
-    const up = await fetch(pick.url, { headers: range ? { Range: range } : {}, signal: AbortSignal.timeout(30000) });
-    if (!up.ok && up.status !== 206) return Response.json({ error: `upstream ${up.status}` }, { status: 502, headers: CORS });
+    // googlevideo 403s requests with no Range or an open-ended Range
+    // (bytes=0-), which is exactly what iOS Safari sends after its
+    // bytes=0-1 probe -> 502 JSON -> MEDIA_ERR_SRC_NOT_SUPPORTED (code 4).
+    // Always ask upstream for a bounded range and answer 206 chunks;
+    // Safari then walks the file with sequential range requests.
+    const total = Number(pick.contentLength) || 0;
+    const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.get("range") || "");
+    const start = m ? Number(m[1]) : 0;
+    const CHUNK = 2 * 1024 * 1024;
+    let end = m && m[2] ? Number(m[2]) : start + CHUNK - 1;
+    if (total > 0) end = Math.min(end, total - 1);
+    if (end < start) return new Response(null, { status: 416, headers: { ...CORS, "Content-Range": `bytes */${total || "*"}` } });
+    const up = await fetch(pick.url, { headers: { Range: `bytes=${start}-${end}` }, signal: AbortSignal.timeout(30000) });
+    if (up.status !== 206) return Response.json({ error: `upstream ${up.status}` }, { status: 502, headers: CORS });
     const h = new Headers({ ...CORS, "Content-Type": "audio/mp4", "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
     for (const k of ["content-length", "content-range"]) { const v = up.headers.get(k); if (v) h.set(k, v); }
-    return new Response(up.body, { status: up.status, headers: h });
+    if (req.method === "HEAD") { try { await up.body?.cancel(); } catch {} return new Response(null, { status: 206, headers: h }); }
+    return new Response(up.body, { status: 206, headers: h });
   } catch (e: any) {
     return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
   }

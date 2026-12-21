@@ -1358,10 +1358,48 @@ async function handleYtmInnertube(req: Request): Promise<Response> {
 // googlevideo URLs are bound to the resolver egress IP, so phones get 403
 // playing them directly; proxy itag 140 (AAC/mp4a, Safari-safe; opus 251
 // is not playable in iOS Safari) with Range passthrough.
+// BUT ANDROID_VR googlevideo without a PO token only serves the first
+// ~1MiB (verified live 21 Dec 2026: bounded range 0-1048575 OK, any later
+// chunk/full/open-ended 403) -> browsers die with MEDIA_ERR_SRC_NOT_SUPPORTED.
+// Primary path is therefore a Piped instance's proxied muxed MP4 (itag 18,
+// H.264+AAC, full file + range verified), Innertube chunk as fallback.
+const PIPED_HOSTS = ["pipedapi.ducks.party", "api.piped.private.coffee", "piped-api.codespace.cz", "pipedapi.darkness.services", "pipedapi.orangenet.cc", "pipedapi.owo.si"];
+const pipedStreamCache = new Map<string, { url: string; expires: number }>();
+async function pipedStreamUrl(videoId: string): Promise<string | null> {
+  const hit = pipedStreamCache.get(videoId);
+  if (hit && hit.expires > Date.now()) return hit.url;
+  for (const host of PIPED_HOSTS) {
+    try {
+      const r = await fetch(`https://${host}/streams/${videoId}`, { signal: AbortSignal.timeout(12000) });
+      if (!r.ok) continue;
+      const d: any = await r.json().catch(() => null);
+      const audio = (d?.audioStreams || []).filter((s: any) => s.url && (s.mimeType || "").includes("mp4"))
+        .sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+      const muxed = (d?.videoStreams || []).filter((s: any) => s.url && (s.mimeType || "").includes("mp4") && !s.videoOnly)
+        .sort((a: any, b: any) => (a.bitrate || 0) - (b.bitrate || 0))[0];
+      const pick = audio || muxed;
+      if (pick?.url) { pipedStreamCache.set(videoId, { url: pick.url, expires: Date.now() + 30 * 60 * 1000 }); return pick.url; }
+    } catch {}
+  }
+  return null;
+}
 async function handleYtmStream(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const videoId = url.searchParams.get("videoId") || "";
   if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) return Response.json({ error: "bad videoId" }, { status: 400, headers: CORS });
+  const pipedUrl = await pipedStreamUrl(videoId).catch(() => null);
+  if (pipedUrl) {
+    const range = req.headers.get("range");
+    const up = await fetch(pipedUrl, { headers: range ? { Range: range } : {}, signal: AbortSignal.timeout(30000) }).catch(() => null);
+    if (up && (up.ok || up.status === 206)) {
+      const h = new Headers({ ...CORS, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
+      h.set("Content-Type", up.headers.get("content-type") || "video/mp4");
+      for (const k of ["content-length", "content-range"]) { const v = up.headers.get(k); if (v) h.set(k, v); }
+      if (req.method === "HEAD") { try { await up.body?.cancel(); } catch {} return new Response(null, { status: up.status, headers: h }); }
+      return new Response(up.body, { status: up.status, headers: h });
+    }
+    pipedStreamCache.delete(videoId);
+  }
   const body = {
     context: { client: { clientName: "ANDROID_VR", clientVersion: "1.65.10", deviceMake: "Oculus", deviceModel: "Quest 3", androidSdkVersion: 32, osName: "Android", osVersion: "12L", hl: "id", gl: "ID" } },
     videoId,

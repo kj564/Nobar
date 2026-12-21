@@ -1387,8 +1387,8 @@ async function handleYtmStream(req: Request): Promise<Response> {
     const total = Number(pick.contentLength) || 0;
     const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.get("range") || "");
     const start = m ? Number(m[1]) : 0;
-    const CHUNK = 2 * 1024 * 1024;
-    let end = m && m[2] ? Number(m[2]) : start + CHUNK - 1;
+    const CHUNK = 1024 * 1024; // googlevideo 403s bounded ranges over ~1MiB too
+    let end = Math.min(m && m[2] ? Number(m[2]) : start + CHUNK - 1, start + CHUNK - 1);
     if (total > 0) end = Math.min(end, total - 1);
     if (end < start) return new Response(null, { status: 416, headers: { ...CORS, "Content-Range": `bytes */${total || "*"}` } });
     const up = await fetch(pick.url, { headers: { Range: `bytes=${start}-${end}` }, signal: AbortSignal.timeout(30000) });

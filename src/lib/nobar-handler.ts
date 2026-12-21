@@ -1507,9 +1507,8 @@ async function invidiousStreamResponse(videoId: string): Promise<Response> {
     const u = `https://${host}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`;
     try {
       const probe = await fetch(u, {
-        method: "HEAD",
-        headers: { "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1" },
-        redirect: "manual",
+        headers: { Range: "bytes=0-0", "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 18_3_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1" },
+        redirect: "follow",
         signal: AbortSignal.timeout(6000),
       });
       try { await probe.body?.cancel(); } catch {}

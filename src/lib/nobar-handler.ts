@@ -1216,6 +1216,7 @@ export async function handle(req: Request): Promise<Response> {
 
   if (path === "/subtitle" || path === "/subtitle/") return handleSubtitle(req);
   if (path === "/ytm/player" || path === "/ytm/player/") return handleYtmPlayer(req);
+  if (path === "/ytm/stream" || path === "/ytm/stream/") return handleYtmStream(req);
   if (path === "/ytm/innertube" || path === "/ytm/innertube/") return handleYtmInnertube(req);
 
   return Response.json(
@@ -1349,6 +1350,41 @@ async function handleYtmInnertube(req: Request): Promise<Response> {
     });
     const text = await res.text();
     return new Response(text, { status: res.status, headers: { ...CORS, "Content-Type": "application/json", "Cache-Control": "no-store" } });
+  } catch (e: any) {
+    return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
+  }
+}
+
+// googlevideo URLs are bound to the resolver egress IP, so phones get 403
+// playing them directly; proxy itag 140 (AAC/mp4a, Safari-safe; opus 251
+// is not playable in iOS Safari) with Range passthrough.
+async function handleYtmStream(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  const videoId = url.searchParams.get("videoId") || "";
+  if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) return Response.json({ error: "bad videoId" }, { status: 400, headers: CORS });
+  const body = {
+    context: { client: { clientName: "ANDROID_VR", clientVersion: "1.65.10", deviceMake: "Oculus", deviceModel: "Quest 3", androidSdkVersion: 32, osName: "Android", osVersion: "12L", hl: "id", gl: "ID" } },
+    videoId,
+    playbackContext: { contentPlaybackContext: { html5Preference: "HTML5_PREF_WANTS" } },
+  };
+  try {
+    const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", ...ytmAuthHeaders(req) },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(20000),
+    });
+    const data: any = await res.json().catch(() => null);
+    const fmts = (data?.streamingData?.adaptiveFormats || []).filter((f: any) => f.url);
+    const pick = fmts.find((f: any) => f.itag === 140) || fmts.find((f: any) => f.itag === 139)
+      || fmts.filter((f: any) => f.mimeType?.startsWith("audio/mp4")).sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0];
+    if (!pick) return Response.json({ error: data?.playabilityStatus?.reason || "no stream" }, { status: 502, headers: CORS });
+    const range = req.headers.get("range");
+    const up = await fetch(pick.url, { headers: range ? { Range: range } : {}, signal: AbortSignal.timeout(30000) });
+    if (!up.ok && up.status !== 206) return Response.json({ error: `upstream ${up.status}` }, { status: 502, headers: CORS });
+    const h = new Headers({ ...CORS, "Content-Type": "audio/mp4", "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
+    for (const k of ["content-length", "content-range"]) { const v = up.headers.get(k); if (v) h.set(k, v); }
+    return new Response(up.body, { status: up.status, headers: h });
   } catch (e: any) {
     return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
   }

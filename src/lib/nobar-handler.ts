@@ -1393,11 +1393,19 @@ async function handleYtmStream(req: Request): Promise<Response> {
     if (end < start) return new Response(null, { status: 416, headers: { ...CORS, "Content-Range": `bytes */${total || "*"}` } });
     // Range header only works for early offsets; googlevideo wants the
     // range as a URL query param for later chunks (yt-dlp style).
-    const upUrl = pick.url + (pick.url.includes("?") ? "&" : "?") + `range=${start}-${end}`;
-    const up = await fetch(upUrl, { signal: AbortSignal.timeout(30000) });
+    const sep = pick.url.includes("?") ? "&" : "?";
+    // From the start, try the whole file in one upstream fetch (range
+    // param, not header); fall back to a 1MiB chunk if googlevideo 403s.
+    let up: Response | null = null;
+    let servedEnd = end;
+    if (start === 0 && total > 0 && (!m || !m[2])) {
+      const full = await fetch(`${pick.url}${sep}range=0-${total - 1}`, { signal: AbortSignal.timeout(30000) }).catch(() => null);
+      if (full?.ok) { up = full; servedEnd = total - 1; }
+    }
+    if (!up) up = await fetch(`${pick.url}${sep}range=${start}-${end}`, { signal: AbortSignal.timeout(30000) });
     if (!up.ok) return Response.json({ error: `upstream ${up.status}` }, { status: 502, headers: CORS });
     const h = new Headers({ ...CORS, "Content-Type": "audio/mp4", "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
-    const len = Number(up.headers.get("content-length")) || (end - start + 1);
+    const len = Number(up.headers.get("content-length")) || (servedEnd - start + 1);
     h.set("Content-Length", String(len));
     h.set("Content-Range", `bytes ${start}-${start + len - 1}/${total || "*"}`);
     if (req.method === "HEAD") { try { await up.body?.cancel(); } catch {} return new Response(null, { status: 206, headers: h }); }

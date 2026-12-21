@@ -1301,23 +1301,59 @@ function ytmAuthHeaders(req: Request): Record<string, string> {
   if (au) h["X-Goog-AuthUser"] = au;
   return h;
 }
+// Upstream ytm-rs (innertube.rs) plays anonymous via the visionOS client
+// with a visitorData; without visitorData YouTube bot-checks datacenter
+// IPs (LOGIN_REQUIRED, verified 21 Dec 2026) and ANDROID_VR/Piped both
+// died that way. Mirror upstream: VISIONOS first, IOS_PRODUCER fallback.
+const YTM_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+let visitorCache: { vd: string; expires: number } | null = null;
+async function visitorData(force = false): Promise<string> {
+  if (!force && visitorCache && visitorCache.expires > Date.now()) return visitorCache.vd;
+  try {
+    const r = await fetch("https://www.youtube.com/", { headers: { "User-Agent": YTM_UA }, signal: AbortSignal.timeout(15000) });
+    const html = await r.text();
+    const vd = /"visitorData":"([^"]+)"/.exec(html)?.[1] || "";
+    if (vd) visitorCache = { vd, expires: Date.now() + 30 * 60 * 1000 };
+    return vd;
+  } catch { return visitorCache?.vd || ""; }
+}
+const YTM_CLIENTS = [
+  { name: "VISIONOS", id: "101", version: "1.02", ua: YTM_UA, model: "RealityDevice17,1", os: "visionOS", osVersion: "26.5.23O471" },
+  { name: "IOS_PRODUCER", id: "92", version: "0.147.945", ua: "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", model: "iPhone16,2", os: "iPhone", osVersion: "18.3.2.22D82" },
+];
+async function ytmPlayer(videoId: string, req: Request, signedIn: boolean): Promise<any> {
+  let last: any = null;
+  for (const c of YTM_CLIENTS) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const vd = await visitorData(attempt > 0);
+      const body = {
+        context: { client: { clientName: c.name, clientVersion: c.version, deviceMake: "Apple", deviceModel: c.model, userAgent: c.ua, osName: c.os, osVersion: c.osVersion, hl: "en", gl: "US", visitorData: vd } },
+        videoId, contentCheckOk: true, racyCheckOk: true,
+      };
+      try {
+        const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "User-Agent": c.ua, "X-YouTube-Client-Name": c.id, "X-YouTube-Client-Version": c.version, "X-Goog-Visitor-Id": vd, Origin: "https://www.youtube.com", ...(signedIn ? ytmAuthHeaders(req) : {}) },
+          body: JSON.stringify(body),
+          signal: AbortSignal.timeout(20000),
+        });
+        const data: any = await res.json().catch(() => null);
+        if (data?.playabilityStatus?.status === "OK" && data?.streamingData?.adaptiveFormats?.some((f: any) => f.url)) return data;
+        last = data;
+        // Bot-check: refresh visitorData once, then next client.
+        if (data?.playabilityStatus?.status !== "LOGIN_REQUIRED") break;
+      } catch (e) { last = last || { playabilityStatus: { status: "ERROR", reason: String((e as any)?.message || e) } }; break; }
+    }
+  }
+  return last;
+}
 async function handleYtmPlayer(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const videoId = url.searchParams.get("videoId") || "";
   if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) return Response.json({ error: "bad videoId" }, { status: 400, headers: CORS });
-  const body = {
-    context: { client: { clientName: "ANDROID_VR", clientVersion: "1.65.10", deviceMake: "Oculus", deviceModel: "Quest 3", androidSdkVersion: 32, osName: "Android", osVersion: "12L", hl: "id", gl: "ID" } },
-    videoId,
-    playbackContext: { contentPlaybackContext: { html5Preference: "HTML5_PREF_WANTS" } },
-  };
   try {
-    const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", ...ytmAuthHeaders(req) },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(20000),
-    });
-    const data: any = await res.json().catch(() => null);
+    const signedIn = !!(req.headers.get("authorization") || url.searchParams.get("at") || req.headers.get("x-ytm-cookie"));
+    const data: any = await ytmPlayer(videoId, req, signedIn) || await ytmPlayer(videoId, req, false);
     const sd = data?.streamingData || {};
     const audio = (sd.adaptiveFormats || []).filter((f: any) => f.mimeType?.startsWith("audio/") && f.url)
       .map((f: any) => ({ url: f.url, mimeType: f.mimeType, bitrate: f.bitrate || 0, itag: f.itag }));
@@ -1391,52 +1427,16 @@ async function handleYtmStream(req: Request): Promise<Response> {
   const videoId = url.searchParams.get("videoId") || "";
   if (!/^[A-Za-z0-9_-]{6,20}$/.test(videoId)) return Response.json({ error: "bad videoId" }, { status: 400, headers: CORS });
   const signedIn = !!(req.headers.get("authorization") || url.searchParams.get("at") || req.headers.get("x-ytm-cookie"));
-  const pipedUrl = signedIn ? null : await pipedStreamUrl(videoId).catch(() => null);
-  if (pipedUrl) {
-    const range = req.headers.get("range");
-    const up = await fetch(pipedUrl, { headers: range ? { Range: range } : {}, signal: AbortSignal.timeout(30000) }).catch(() => null);
-    if (up && (up.ok || up.status === 206)) {
-      const h = new Headers({ ...CORS, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
-      h.set("Content-Type", up.headers.get("content-type") || "video/mp4");
-      const cl = up.headers.get("content-length"); if (cl) h.set("Content-Length", cl);
-      // Piped proxy sends a broken Content-Range (relative end/total);
-      // synthesize a correct one from the requested start + length.
-      if (up.status === 206 && range) {
-        const sm = /^bytes=(\d+)-/.exec(range);
-        const len = Number(cl) || 0;
-        if (sm && len > 0) {
-          const s = Number(sm[1]);
-          let total = pipedStreamCache.get(videoId)?.total || 0;
-          if (!total) {
-            const head = await fetch(pipedUrl, { method: "HEAD", signal: AbortSignal.timeout(15000) }).catch(() => null);
-            total = Number(head?.headers.get("content-length")) || 0;
-            const e = pipedStreamCache.get(videoId); if (e && total) e.total = total;
-          }
-          h.set("Content-Range", `bytes ${s}-${s + len - 1}/${total || "*"}`);
-        }
-      }
-      if (req.method === "HEAD") { try { await up.body?.cancel(); } catch {} return new Response(null, { status: up.status, headers: h }); }
-      return new Response(up.body, { status: up.status, headers: h });
-    }
-    pipedStreamCache.delete(videoId);
-  }
-  const body = {
-    context: { client: { clientName: "ANDROID_VR", clientVersion: "1.65.10", deviceMake: "Oculus", deviceModel: "Quest 3", androidSdkVersion: 32, osName: "Android", osVersion: "12L", hl: "id", gl: "ID" } },
-    videoId,
-    playbackContext: { contentPlaybackContext: { html5Preference: "HTML5_PREF_WANTS" } },
-  };
   try {
-    const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "User-Agent": "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", ...ytmAuthHeaders(req) },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(20000),
-    });
-    const data: any = await res.json().catch(() => null);
+    const data: any = await ytmPlayer(videoId, req, signedIn) || await ytmPlayer(videoId, req, false);
     const fmts = (data?.streamingData?.adaptiveFormats || []).filter((f: any) => f.url);
     const pick = fmts.find((f: any) => f.itag === 140) || fmts.find((f: any) => f.itag === 139)
       || fmts.filter((f: any) => f.mimeType?.startsWith("audio/mp4")).sort((a: any, b: any) => (b.bitrate || 0) - (a.bitrate || 0))[0];
-    if (!pick) return Response.json({ error: data?.playabilityStatus?.reason || "no stream" }, { status: 502, headers: CORS });
+    if (!pick) {
+      const pipedResp = await pipedStreamResponse(req, videoId).catch(() => null);
+      if (pipedResp) return pipedResp;
+      return Response.json({ error: data?.playabilityStatus?.reason || "no stream" }, { status: 502, headers: CORS });
+    }
     // googlevideo 403s requests with no Range or an open-ended Range
     // (bytes=0-), which is exactly what iOS Safari sends after its
     // bytes=0-1 probe -> 502 JSON -> MEDIA_ERR_SRC_NOT_SUPPORTED (code 4).
@@ -1471,4 +1471,37 @@ async function handleYtmStream(req: Request): Promise<Response> {
   } catch (e: any) {
     return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
   }
+}
+
+async function pipedStreamResponse(req: Request, videoId: string): Promise<Response | null> {
+  const pipedUrl = await pipedStreamUrl(videoId).catch(() => null);
+  if (pipedUrl) {
+    const range = req.headers.get("range");
+    const up = await fetch(pipedUrl, { headers: range ? { Range: range } : {}, signal: AbortSignal.timeout(30000) }).catch(() => null);
+    if (up && (up.ok || up.status === 206)) {
+      const h = new Headers({ ...CORS, "Accept-Ranges": "bytes", "Cache-Control": "no-store" });
+      h.set("Content-Type", up.headers.get("content-type") || "video/mp4");
+      const cl = up.headers.get("content-length"); if (cl) h.set("Content-Length", cl);
+      // Piped proxy sends a broken Content-Range (relative end/total);
+      // synthesize a correct one from the requested start + length.
+      if (up.status === 206 && range) {
+        const sm = /^bytes=(\d+)-/.exec(range);
+        const len = Number(cl) || 0;
+        if (sm && len > 0) {
+          const s = Number(sm[1]);
+          let total = pipedStreamCache.get(videoId)?.total || 0;
+          if (!total) {
+            const head = await fetch(pipedUrl, { method: "HEAD", signal: AbortSignal.timeout(15000) }).catch(() => null);
+            total = Number(head?.headers.get("content-length")) || 0;
+            const e = pipedStreamCache.get(videoId); if (e && total) e.total = total;
+          }
+          h.set("Content-Range", `bytes ${s}-${s + len - 1}/${total || "*"}`);
+        }
+      }
+      if (req.method === "HEAD") { try { await up.body?.cancel(); } catch {} return new Response(null, { status: up.status, headers: h }); }
+      return new Response(up.body, { status: up.status, headers: h });
+    }
+    pipedStreamCache.delete(videoId);
+  }
+  return null;
 }

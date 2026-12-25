@@ -10,7 +10,7 @@
 // On repeat visits, all JS/CSS/images load from cache → instant page load.
 // IMPORTANT: bump CACHE_VERSION on every deploy to force SW update.
 
-const CACHE_VERSION = "nobar-v5";  // v5: bust stale TV bundle/cache after mzfi promo filter
+const CACHE_VERSION = "nobar-v6";  // v6: TV held v5 bundle; clear ALL caches + reload clients once
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const IMAGE_CACHE = `${CACHE_VERSION}-images`;
 
@@ -22,13 +22,10 @@ self.addEventListener("install", (event) => {
 // Activate: clean ALL old caches (any version that doesn't match current).
 self.addEventListener("activate", (event) => {
   event.waitUntil(
-    caches.keys().then((keys) =>
-      Promise.all(
-        keys
-          .filter((k) => !k.startsWith(CACHE_VERSION))
-          .map((k) => caches.delete(k))
-      )
-    )
+    caches.keys()
+      .then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
+      .then(() => self.clients.matchAll({ type: "window" }))
+      .then((clients) => clients.forEach((c) => { try { c.navigate(c.url); } catch (e) {} }))
   );
   // Take control of ALL clients immediately (force update).
   self.clients.claim();
@@ -44,6 +41,7 @@ self.addEventListener("fetch", (event) => {
 
   // Skip cdn-proxy Worker requests (dynamic, can't cache).
   if (url.hostname.includes("nobar-cdn-proxy")) return;
+  if (url.hostname === "nobar-stream.vercel.app") return; // resolver JSON: never cache
 
   // Skip video segment requests (handled by hls.js, don't cache).
   if (url.hostname.includes("stream121.space")) return;

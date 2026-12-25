@@ -25,7 +25,11 @@ function nobarProxyPath(path: string): string {
   // redirect response carries no CORS headers, so browser fetch dies with
   // "Failed to fetch". Always call the trailing-slash form directly.
   const slashed = path.replace(/^([^?]*[^/?])(\?|$)/, "$1/$2");
-  if (nobarProxyUrl) return `${nobarProxyUrl}${slashed}`;
+  // Cache-bust resolve/search JSON: TV browsers held pre-filter mzfi promo
+  // responses in HTTP cache long after resolver fixes deployed.
+  const sep2 = slashed.includes("?") ? "&" : "?";
+  const busted = `${slashed}${sep2}_cb=${Date.now()}`;
+  if (nobarProxyUrl) return `${nobarProxyUrl}${busted}`;
   const sep = path.includes("?") ? "&" : "?";
   return `${path}${sep}XTransformPort=${NOBAR_PROXY_PORT}`;
 }
@@ -153,7 +157,7 @@ async function tryMzfiServer(
   });
   try {
     const res = await fetch(nobarProxyPath(`/mzfi/resolve?${params}`), {
-      signal: AbortSignal.timeout(25000),
+      signal: AbortSignal.timeout(25000), cache: "no-store",
     });
     if (!res.ok) {
       dbg(`mzfi-server: HTTP ${res.status}`);
@@ -216,7 +220,7 @@ async function resolveStreamInner(
   let vidlinkSubs: Array<{ language: string; url: string }> = [];
   try {
     const vParams = new URLSearchParams({ tmdbId: String(tmdbId), kind, season: String(season), episode: String(episode) });
-    const vRes = await fetch(nobarProxyPath(`/vidlink/resolve?${vParams}`), { signal: AbortSignal.timeout(20000) });
+    const vRes = await fetch(nobarProxyPath(`/vidlink/resolve?${vParams}`), { signal: AbortSignal.timeout(20000), cache: "no-store", cache: "no-store" });
     if (vRes.ok) {
       const vData = await vRes.json();
       vidlinkSubs = (vData.subtitles || []).filter((x: any) => x?.url);
@@ -294,7 +298,7 @@ async function tryLk21(
   });
   try {
     const res = await fetch(nobarProxyPath(`/lk21/resolve?${params}`), {
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(20000), cache: "no-store",
     });
     if (!res.ok) return null;
     const data = await res.json();

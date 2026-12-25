@@ -914,6 +914,13 @@ async function mzfiResolveInner(opts: {
     // Referer gate is the blocker, not codec). Drop sub-2160 HEVC
     // duplicates so error recovery does not cycle needlessly.
     if (/hevc/i.test(String(s.codecName || "")) && Number(s.resolutions) < 2160) continue;
+    // MovieBox "app update" promo placeholder (2026-12-25, Spider-Verse):
+    // real entry metadata passes year/duration, but play returns a single
+    // 1p stream on macdn.aoneroom.com/other/*.mp4 (~23s promo). Reject
+    // sub-144p and /other/ promo streams so chain falls through to lk21.
+    if (Number(s.resolutions) > 0 && Number(s.resolutions) < 144) continue;
+    if (/macdn\.aoneroom\.com\/other\//i.test(String(s.url || ""))) continue;
+    if (/app\s*update|moviebox/i.test(String(s.title || s.name || ""))) continue;
     if (s.url) {
       sources.push({
         quality: `${s.resolutions || s.id || "auto"}p${s.codecName ? " " + String(s.codecName).toUpperCase() : ""}`,
@@ -924,6 +931,8 @@ async function mzfiResolveInner(opts: {
     }
   }
   for (const h of d.hls || []) {
+    if (Number(h.resolutions) > 0 && Number(h.resolutions) < 144) continue;
+    if (/macdn\.aoneroom\.com\/other\//i.test(String(h.url || ""))) continue;
     if (h.url) {
       sources.push({
         quality: h.resolutions ? `${h.resolutions}p` : "Auto",

@@ -10,7 +10,7 @@
 // On repeat visits, all JS/CSS/images load from cache → instant page load.
 // IMPORTANT: bump CACHE_VERSION on every deploy to force SW update.
 
-const CACHE_VERSION = "nobar-v4";  // v4: fix dead bcdnxw Referer injection (skip rule shadowed it)
+const CACHE_VERSION = "nobar-v5";  // v5: bust stale TV bundle/cache after mzfi promo filter
 const STATIC_CACHE = `${CACHE_VERSION}-static`;
 const IMAGE_CACHE = `${CACHE_VERSION}-images`;
 

@@ -28,7 +28,7 @@ function cacheControlFor(path: string): string | null {
     path === "/lk21/resolve" ||
     path === "/lk21/search"
   )
-    return "public, s-maxage=3600, stale-while-revalidate=86400";
+    return "no-store"; // resolve results must never CDN-cache: stale promo source survived filter deploy (Spider-Verse TV, 25 Dec)
   if (path === "/subtitle")
     return "public, s-maxage=86400, stale-while-revalidate=604800";
   return null;

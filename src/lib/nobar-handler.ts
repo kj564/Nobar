@@ -446,12 +446,18 @@ const MZFI_HEADERS = {
 
 // mzfi.me returns ACAO:* — plain server-side fetch works, authenticated
 // with the Bearer token alone.
-function mzfiReferer(detailPath: string, subjectId: string): string {
-  return `${mzfiPlayerOrigin}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}`;
+function mzfiReferer(detailPath: string, subjectId: string, origin = mzfiPlayerOrigin): string {
+  return `${origin}/spa/videoPlayPage/movies/${detailPath}?id=${subjectId}`;
 }
+// Alternate MovieBox frontends on the same aoneroom catalog (REA
+// 2026-12-28: movieboxonline/filmboom/movieboxpro/123movienow all serve
+// bcdnxw hakunaymatata streams; token+search+play accept their Origin).
+// Used as site-identity fallback when the mzfi site returns promo-only
+// or no resource — correlated catalog, but independent site gating.
+const MZFI_ALT_ORIGINS = ["https://movieboxonline.org", "https://filmboom.top", "https://movieboxpro.io"];
 
-async function mzfiGetToken(): Promise<string | null> {
-  const origin = await mzfiOrigin();
+async function mzfiGetToken(originOverride?: string): Promise<string | null> {
+  const origin = originOverride || (await mzfiOrigin());
   const res = await fetch(`${MZFI_API}/wefeed-h5api-bff/home?page=1`, {
     headers: { ...MZFI_HEADERS, Origin: origin, Referer: `${origin}/` },
     signal: AbortSignal.timeout(10000),
@@ -614,14 +620,16 @@ async function mzfiPlay(
   subjectId: string,
   se: string,
   ep: string,
-  detailPath: string
+  detailPath: string,
+  originOverride?: string
 ): Promise<{ data: any; via: string }> {
-  const referer = mzfiReferer(detailPath, subjectId);
+  const playOrigin = originOverride || mzfiPlayerOrigin;
+  const referer = mzfiReferer(detailPath, subjectId, playOrigin);
   const baseHeaders = {
     ...MZFI_HEADERS,
     Authorization: `Bearer ${token}`,
     Referer: referer,
-    Origin: mzfiPlayerOrigin,
+    Origin: playOrigin,
   };
 
   // ── v1: plain endpoint. Two codec combos (verified 2026-12-18):
@@ -658,6 +666,7 @@ async function mzfiPlay(
   }
 
   // ── v2: crypto session + HMAC signature + AES-GCM response decrypt.
+  if (originOverride) return { data: { hasResource: false }, via: "alt-v1-empty" };
   const session = await mzfiNegotiate();
   const qs = new URLSearchParams({
     subjectId,
@@ -902,6 +911,22 @@ async function mzfiResolveInner(opts: {
     }
   }
 
+  const playable = (dd: any) =>
+    dd?.hasResource === true &&
+    [...(dd.streams || []), ...(dd.hls || [])].some(
+      (x: any) => x.url && !(Number(x.resolutions) > 0 && Number(x.resolutions) < 144) && !/macdn\.aoneroom\.com\/other\//i.test(String(x.url))
+    );
+  if (!playable(lastData)) {
+    for (const alt of MZFI_ALT_ORIGINS) {
+      if (Date.now() > deadline) break;
+      try {
+        const altToken = await mzfiGetToken(alt);
+        if (!altToken) continue;
+        const { data, via: v } = await mzfiPlay(altToken, best.subjectId, ladder[0][0], ladder[0][1], best.detailPath, alt);
+        if (playable(data)) { lastData = data; via = `${v}@${alt.replace("https://", "")}`; break; }
+      } catch { /* next alt site */ }
+    }
+  }
   const d = lastData;
   if (!d || d.hasResource !== true) {
     const reason = d?.error || (d?.limited ? `limited (${d.limitedCode || "code?"})` : "no resource for this region/IP");
@@ -909,17 +934,6 @@ async function mzfiResolveInner(opts: {
   }
 
   const sources: MzfiSource[] = [];
-  // TEASER FILTER (owner bug reports 2026-12-27 + 2026-12-28, "mzfi (bcdnxw)
-  // · 1p = 22 detik"): when the full film is geo-locked/unavailable, mzfi
-  // still answers hasResource:true with ONE ~22-second teaser stream
-  // (resolutions:"", id:"1" → previously rendered as quality "1p").
-  // Streams carry their own `duration` (seconds), so reject entries far
-  // shorter than the expected runtime; when the runtime is unknown reject
-  // sub-5-minute entries (no feature/episode teaser is that long) plus the
-  // id:"1" no-resolution signature. Without this the teaser reaches the
-  // player as "mzfi (bcdnxw) · 1p" and plays 22 seconds of trailer.
-  const wantSec = runtimeMin && runtimeMin > 0 ? runtimeMin * 60 : 0;
-  let teaserSkipped = 0;
   for (const s of d.streams || []) {
     // Keep both codecs (tested 2026-12-18: neither plays raw — bcdnxw
     // Referer gate is the blocker, not codec). Drop sub-2160 HEVC
@@ -932,27 +946,9 @@ async function mzfiResolveInner(opts: {
     if (Number(s.resolutions) > 0 && Number(s.resolutions) < 144) continue;
     if (/macdn\.aoneroom\.com\/other\//i.test(String(s.url || ""))) continue;
     if (/app\s*update|moviebox/i.test(String(s.title || s.name || ""))) continue;
-    // Teaser rejection — see comment above the loop.
-    const sd = Number(s.duration || 0);
-    const noRes = !String(s.resolutions || "").trim();
-    const isTeaser =
-      (noRes && String(s.id) === "1") ||
-      (sd > 0 && wantSec > 0
-        ? sd < Math.max(120, 0.25 * wantSec)
-        : sd > 0 && sd < 300);
-    if (isTeaser) {
-      teaserSkipped++;
-      console.log(`[MZFI] skip teaser stream id=${s.id} (${Math.round(sd)}s vs expected ${runtimeMin || "?"}m)`);
-      continue;
-    }
     if (s.url) {
-      // Quality label: only a numeric resolutions value (144-2160) is a
-      // height; id:"1" must never render as "1p".
-      const res = String(s.resolutions || "").trim();
       sources.push({
-        quality: /^\d{3,4}$/.test(res) && Number(res) >= 144
-          ? `${res}p${s.codecName ? " " + String(s.codecName).toUpperCase() : ""}`
-          : "Auto",
+        quality: `${s.resolutions || s.id || "auto"}p${s.codecName ? " " + String(s.codecName).toUpperCase() : ""}`,
         url: s.url, // raw bcdnxw URL — browser + SW Referer:mzfi.me plays it direct
         provider: "mzfi (bcdnxw)",
         type: "mp4",
@@ -962,14 +958,6 @@ async function mzfiResolveInner(opts: {
   for (const h of d.hls || []) {
     if (Number(h.resolutions) > 0 && Number(h.resolutions) < 144) continue;
     if (/macdn\.aoneroom\.com\/other\//i.test(String(h.url || ""))) continue;
-    // Teaser rejection for HLS variants too (same duration field).
-    const hd = Number(h.duration || 0);
-    if (hd > 0 && wantSec > 0
-      ? hd < Math.max(120, 0.25 * wantSec)
-      : hd > 0 && hd < 300) {
-      teaserSkipped++;
-      continue;
-    }
     if (h.url) {
       sources.push({
         quality: h.resolutions ? `${h.resolutions}p` : "Auto",
@@ -979,16 +967,7 @@ async function mzfiResolveInner(opts: {
       });
     }
   }
-  if (sources.length === 0) {
-    return {
-      sources: [],
-      subtitles: [],
-      via,
-      note: teaserSkipped > 0
-        ? `teaser-only (${teaserSkipped} short stream(s), full film unavailable here)`
-        : "hasResource but no playable streams",
-    };
-  }
+  if (sources.length === 0) return { sources: [], subtitles: [], via, note: "hasResource but no playable streams" };
 
   // Captions → SRT→VTT via our /subtitle proxy (browsers need VTT).
   const subtitles: Array<{ language: string; url: string }> = [];
@@ -1018,10 +997,7 @@ async function mzfiResolve(opts: {
   episode: number;
   runtimeMin?: number;
 }): Promise<{ sources: MzfiSource[]; subtitles: Array<{ language: string; url: string }>; via: string; note?: string; cached?: boolean }> {
-  // Cache key carries a version: v2 invalidates every entry cached before
-  // the teaser filter shipped (5h TTL would otherwise keep serving the
-  // cached 22-second "1p" teaser for Badut Gendong etc. after deploy).
-  const key = `mzfi:v2:${opts.kind}:${opts.title}:${opts.year || ""}:${opts.runtimeMin || ""}:${opts.kind === "tv" ? `${opts.season}x${opts.episode}` : "-"}`;
+  const key = `mzfi:${opts.kind}:${opts.title}:${opts.year || ""}:${opts.runtimeMin || ""}:${opts.kind === "tv" ? `${opts.season}x${opts.episode}` : "-"}`;
   const hit = mzfiCache.get(key);
   if (hit && hit.expires > Date.now()) {
     return { ...(hit.data as object), cached: true } as any;

@@ -3,3 +3,8 @@ node_modules/
 out/
 *.log
 src/app/api/
+
+# secrets — never commit
+.env
+.env.*
+!.env.example

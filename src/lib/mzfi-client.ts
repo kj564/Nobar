@@ -112,10 +112,15 @@ async function getMzfiToken(): Promise<string | null> {
   }
 }
 
-// Search mzfi for a movie by title.
+// Search mzfi for a movie by title. Candidates are verified against the
+// expected year + duration BEFORE play: the catalog holds same-title films
+// ("The Lion King" 1994 AND 2019 — items carry releaseDate + duration in
+// seconds), so title-only matching plays the wrong film.
 async function searchMzfi(
   token: string,
-  title: string
+  title: string,
+  year?: string,
+  runtimeMin?: number
 ): Promise<{ subjectId: string; detailPath: string; title: string } | null> {
   try {
     const res = await fetch(`${MZFI_BASE}/wefeed-h5api-bff/subject/search`, {
@@ -125,7 +130,7 @@ async function searchMzfi(
         ...mzfiHeaders(token),
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ keyword: title, page: 1, perPage: 5 }),
+      body: JSON.stringify({ keyword: title, page: 1, perPage: 10 }),
     });
     const data = await res.json();
     const items = data?.data?.items || [];
@@ -142,12 +147,50 @@ async function searchMzfi(
     // Do NOT prefix-match: "The Matrix" must never resolve to
     // "The Matrix Reloaded" (a different film). Only the exact title (after
     // qualifier-stripping) is accepted.
-    const norm = (s: string) => s.toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g, "").replace(/[^a-z0-9]/g, "").replace(/(19|20)\d{2}$/, "");
+    const norm = (s: string) => s.toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g, "").replace(/[^a-z0-9]/g, "").replace(/(19|20)\d{2}$/g, "");
     const wantNorm = norm(title);
-    const best = items.find((item: any) => norm(item.title || "") === wantNorm);
-    if (!best) {
+    const exact = items.filter((item: any) => norm(item.title || "") === wantNorm);
+    if (exact.length === 0) {
       mdbg(`search: no match for "${title}" in ${items.length} items: ${items.slice(0, 4).map((i: any) => i.title).join(" | ")}`);
       return null;
+    }
+
+    // Disambiguate exact-title candidates by YEAR (+40) and DURATION (+50):
+    // a candidate whose releaseDate year or duration conflicts with the
+    // TMDB data is only used when nothing clean remains.
+    const wantYear = year ? Number((year.match(/(19|20)\d{2}/) || [])[0]) || 0 : 0;
+    const wantSec = runtimeMin && runtimeMin > 0 ? runtimeMin * 60 : 0;
+    type Cand = { item: any; score: number; conflicts: string[] };
+    const scored: Cand[] = exact.map((item: any) => {
+      let score = 100;
+      const conflicts: string[] = [];
+      const candYear = Number(((String(item.releaseDate || "")).match(/(19|20)\d{2}/) || [])[0]) || 0;
+      if (wantYear > 0 && candYear > 0) {
+        if (Math.abs(candYear - wantYear) <= 1) score += 40;
+        else conflicts.push(`year ${candYear}≠${wantYear}`);
+      }
+      const candSec = Number(item.duration || 0);
+      if (wantSec > 0 && candSec > 0) {
+        const diff = Math.abs(candSec - wantSec);
+        if (diff <= Math.max(300, 0.12 * wantSec)) score += 50;
+        else conflicts.push(`dur ${Math.round(candSec / 60)}m≠${runtimeMin}m`);
+      }
+      return { item, score, conflicts };
+    });
+    // Hard-reject conflicting candidates: this browser path is movies-only,
+    // and a same-title different-year film is exactly the "wrong film" bug.
+    // Returning null lets the chain fall through to vidlink/lk21 (TMDB-ID
+    // matched). The player-side duration guard still verifies whatever plays.
+    const clean = scored.filter((c) => c.conflicts.length === 0).sort((a, b) => b.score - a.score);
+    const chosen = clean[0];
+    if (!chosen) {
+      const why = scored[0]?.conflicts.join("; ") || "no exact title";
+      mdbg(`search: rejected (${why}) — no verified match`);
+      return null;
+    }
+    const best = chosen.item;
+    if (scored.length > 1) {
+      mdbg(`search: disambiguated ${scored.length} same-title items → "${best.title}" (score ${chosen.score}, year ${String(best.releaseDate || "").slice(0, 4) || "?"}, dur ${Math.round((Number(best.duration) || 0) / 60)}m)`);
     }
     mdbg(`search match: "${best.title}" (id ${best.subjectId}, path ${best.detailPath || ""})`);
     return {
@@ -175,7 +218,8 @@ async function playMzfi(
   detailPath: string,
   kind: "movie" | "tv",
   season: number,
-  episode: number
+  episode: number,
+  runtimeMin?: number
 ): Promise<
   | { sources: Array<{ quality: string; url: string; provider: string; type: string }>; subtitles: any[] }
   | null
@@ -225,15 +269,39 @@ async function playMzfi(
     const streams = data?.data?.streams || [];
     mdbg(`play: HTTP ${res.status}, id=${subjectId}, path=${detailPath}, se=${seParam},ep=${epParam},sign=${signSuffix ? "1" : "0"}, hasResource=${hasResource}, streams=${streams.length}, hls=${(data?.data?.hls || []).length}, dash=${(data?.data?.dash || []).length}`);
     const sources: Array<{ quality: string; url: string; provider: string; type: string }> = [];
+    // TEASER FILTER (owner bug report 2026-12-27): when the full film is
+    // geo-locked/unavailable, mzfi still answers hasResource:true with ONE
+    // ~22-second teaser stream (resolutions:"", id:"1" → we labeled it
+    // "1p"). Each stream carries its own `duration` (seconds), so reject
+    // entries far shorter than the expected runtime before they reach the
+    // player: keep only streams ≥ 25% of expected (or ≥ 5 min when the
+    // expected runtime is unknown — no feature/episode teaser is that long).
+    const wantSec = runtimeMin && runtimeMin > 0 ? runtimeMin * 60 : 0;
+    let teaserSkipped = 0;
     for (const s of streams) {
-      if (s.url) {
-        sources.push({
-          quality: `${s.resolutions || s.id || "auto"}p`,
-          url: s.url, // direct URL — SW injects Referer: mzfi.me
-          provider: "mzfi (bcdnxw)",
-          type: "mp4",
-        });
+      if (!s.url) continue;
+      const sd = Number(s.duration || 0);
+      const isTeaser =
+        sd > 0 && wantSec > 0
+          ? sd < Math.max(120, 0.25 * wantSec)
+          : sd > 0 && sd < 300;
+      if (isTeaser) {
+        teaserSkipped++;
+        mdbg(`play: skip teaser stream id=${s.id} (${Math.round(sd)}s vs ${runtimeMin || "?"}m)`);
+        continue;
       }
+      // Quality label: only a numeric resolutions value (144-2160) is a
+      // height; id:"1" must never render as "1p".
+      const res = String(s.resolutions || "").trim();
+      sources.push({
+        quality: /^\d{3,4}$/.test(res) && Number(res) >= 144 ? `${res}p` : "Auto",
+        url: s.url, // direct URL — SW injects Referer: mzfi.me
+        provider: "mzfi (bcdnxw)",
+        type: "mp4",
+      });
+    }
+    if (teaserSkipped > 0 && sources.length === 0) {
+      mdbg(`play: all ${teaserSkipped} stream(s) were teasers — full film unavailable here`);
     }
     if (sources.length > 0) {
       console.log("[MZFI] Direct play: " + sources.length + " streams");
@@ -250,13 +318,30 @@ async function playMzfi(
   try {
     const CDN_PROXY_URL = process.env.NEXT_PUBLIC_CDN_PROXY_URL || "";
     const isStatic = CDN_PROXY_URL.length > 0;
+    // runtime → Worker teaser filter (sub-25%-of-runtime and id:"1"
+    // no-resolution streams are rejected server-side too).
+    const rtParam = `&runtime=${runtimeMin && runtimeMin > 0 ? runtimeMin : 0}`;
     const workerUrl = isStatic
-      ? `${CDN_PROXY_URL}/mzfi-play?subjectId=${subjectId}&detailPath=${detailPath}&token=${encodeURIComponent(token)}&kind=${kind}`
-      : `/mzfi-play?subjectId=${subjectId}&detailPath=${detailPath}&token=${encodeURIComponent(token)}&kind=${kind}&XTransformPort=3003`;
+      ? `${CDN_PROXY_URL}/mzfi-play?subjectId=${subjectId}&detailPath=${detailPath}&token=${encodeURIComponent(token)}&kind=${kind}${rtParam}`
+      : `/mzfi-play?subjectId=${subjectId}&detailPath=${detailPath}&token=${encodeURIComponent(token)}&kind=${kind}${rtParam}&XTransformPort=3003`;
 
     const res = await fetch(workerUrl, { credentials: "omit" });
     const result = await res.json();
-    const sources = result?.sources || [];
+    const allSources = result?.sources || [];
+    // CLIENT-SIDE TEASER GUARD (owner bug 2026-12-28, "1p = 22 detik"):
+    // the Worker edge-caches responses for 5h, so a pre-fix cached payload
+    // can still contain the teaser labeled "1p". Drop any numeric quality
+    // below 144 ("1p", "2p"...) right here — cache-proof, deploy-order
+    // independent. "Auto" passes (unknown height, verified by the player's
+    // duration guard).
+    const sources = allSources.filter((s: any) => {
+      const q = parseInt(String(s.quality || ""), 10);
+      if (Number.isFinite(q) && q > 0 && q < 144) {
+        console.log("[MZFI] Worker play: dropping teaser-quality source " + s.quality);
+        return false;
+      }
+      return true;
+    });
     if (sources.length === 0) {
       console.log("[MZFI] Worker play: no streams (error=" + (result?.error || 'none') + ")");
       return null;
@@ -325,7 +410,8 @@ export async function resolveMzfiClient(
   year?: string,
   kind: "movie" | "tv" = "movie",
   season: number = 1,
-  episode: number = 1
+  episode: number = 1,
+  runtime?: number
 ): Promise<{
   sources: Array<{ quality: string; url: string; provider: string; type: string }>;
   subtitles: any[];
@@ -343,7 +429,7 @@ export async function resolveMzfiClient(
     }
     console.log("[MZFI] Token OK");
 
-    const searchResult = await searchMzfi(token, title);
+    const searchResult = await searchMzfi(token, title, year, runtime);
     if (!searchResult) {
       console.log("[MZFI] Search: no results for", title);
       return null;
@@ -356,7 +442,8 @@ export async function resolveMzfiClient(
       searchResult.detailPath,
       kind,
       season,
-      episode
+      episode,
+      runtime
     );
     if (!playResult || playResult.sources.length === 0) {
       console.log("[MZFI] No streams (unavailable in region)");

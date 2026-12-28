@@ -157,6 +157,29 @@ export async function fetchTVDetailClient(
   });
 }
 
+// ─── External IDs (IMDB etc.) ──────────────────────────────────────────
+//
+// Some embed fallback providers (2embed, multiembed, vidsrc.xyz) key on
+// IMDB IDs rather than TMDB IDs — their coverage differs per key type, so
+// NativePlayer fetches this lazily (only when the embed fallback becomes
+// visible). TMDB's /external_ids endpoint is CORS-open and tiny; safe to
+// call directly from the browser on static deploys (no proxy needed).
+
+export async function fetchExternalIdsClient(
+  id: number,
+  kind: "movie" | "tv" = "movie"
+): Promise<{ imdbId?: string }> {
+  try {
+    const data = await tmdbGetClient<{ imdb_id?: string | null }>(
+      `/${kind === "tv" ? "tv" : "movie"}/${id}/external_ids`
+    );
+    return { imdbId: data.imdb_id || undefined };
+  } catch {
+    // Non-fatal: IMDB-keyed providers fall back to TMDB-ID URLs.
+    return {};
+  }
+}
+
 // ─── Discover by genre ────────────────────────────────────────────────
 //
 // Same params as server-side fetchByGenre(): sort by popularity desc,

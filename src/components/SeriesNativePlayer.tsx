@@ -52,6 +52,9 @@ export function SeriesNativePlayer({ tmdbId, title, seasons }: SeriesNativePlaye
   }, [tmdbId, activeSeason]);
 
   const realSeasons = seasons?.filter((s) => s.season_number > 0) || [];
+  // Expected duration of the active episode (TMDB) — feeds the wrong-film
+  // guard in NativePlayer (resolver disambiguation + duration verification).
+  const activeEpisodeRuntime = episodes.find((e) => e.episode_number === activeEpisode)?.runtime || undefined;
 
   return (
     <div className="space-y-4">
@@ -61,6 +64,7 @@ export function SeriesNativePlayer({ tmdbId, title, seasons }: SeriesNativePlaye
         kind="tv"
         season={activeSeason}
         episode={activeEpisode}
+        runtime={activeEpisodeRuntime}
       />
 
       {/* Season + Episode selector */}

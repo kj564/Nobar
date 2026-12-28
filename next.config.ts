@@ -37,11 +37,20 @@ const nextConfig: NextConfig = {
             { source: "/vidlink/:path*", destination: "http://localhost:3003/vidlink/:path*" },
             { source: "/idlix/:path*", destination: "http://localhost:3003/idlix/:path*" },
             { source: "/mzfi/:path*", destination: "http://localhost:3003/mzfi/:path*" },
+            { source: "/2embed/:path*", destination: "http://localhost:3003/2embed/:path*" },
             { source: "/mp4", destination: "http://localhost:3003/mp4" },
             { source: "/mzfi-play", destination: "http://localhost:3003/mzfi-play" },
+            // vidlink Edge-Cache-Cookie HLS proxy (manifest + segment streaming)
+            { source: "/hls/manifest", destination: "http://localhost:3003/hls/manifest" },
+            { source: "/hls/segment", destination: "http://localhost:3003/hls/segment" },
             { source: "/lk21/:path*", destination: "http://localhost:3003/lk21/:path*" },
             { source: "/videonode/:path*", destination: "http://localhost:3003/videonode/:path*" },
             { source: "/subtitle", destination: "http://localhost:3003/subtitle" },
+            // vidsrc.su Chromium relay (mini-services/vidsrc-su-relay) —
+            // TMDB-ID HLS source; XTransformPort stays in the query for the
+            // Caddy preview path (rewrite covers direct :3000 access).
+            { source: "/resolve/:path*", destination: "http://localhost:3006/resolve/:path*" },
+            { source: "/resolve", destination: "http://localhost:3006/resolve" },
           ];
         },
       }

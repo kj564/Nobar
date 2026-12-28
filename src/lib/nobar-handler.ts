@@ -125,7 +125,7 @@ async function lk21Search(query: string): Promise<Array<{ slug: string; title: s
   const results: Array<{ slug: string; title: string; url: string }> = [];
   const seen = new Set<string>();
 
-  const re = /href="https:\/\/lk21official\.fun\/([^"]+)\/"/g;
+  const re = /href="https:\/\/lk21official\.fun\/([^"/]+)\/"/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(html)) !== null) {
     const slug = m[1];
@@ -742,7 +742,7 @@ function mzfiNormTitle(s: string): string {
     .toLowerCase()
     .replace(/\[[^\]]*\]|\([^)]*\)/g, "")
     .replace(/[^a-z0-9]/g, "")
-    .replace(/(19|20)\d{2}$/g, "");
+    .replace(/(19|20)\d{2}$/, "");
 }
 
 async function mzfiSearch(

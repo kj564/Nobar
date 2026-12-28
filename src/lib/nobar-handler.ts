@@ -352,7 +352,7 @@ async function handleMp4(req: Request): Promise<Response> {
   }
   const host = parsed.hostname;
   // Quota guard: only hakunaymatata CDN hosts may flow through Vercel.
-  if (!/^(bcdnxw|bcdn)\.hakunaymatata\.com$/.test(host) && host !== "www.fzmovies.cms" && host !== "fzmovies.cms") {
+  if (!/^(bcdnxw|bcdn)\.hakunaymatata\.com$/.test(host) && host !== "www.fzmovies.cms" && host !== "fzmovies.cms" && host !== "ailok.pe") {
     return Response.json({ error: "host not allowed" }, { status: 403, headers: CORS });
   }
   const h: Record<string, string> = { Accept: "*/*" };
@@ -1113,11 +1113,47 @@ async function vidlinkResolve(tmdbId: string, kind: "movie" | "tv", season: numb
       type: "hls",
     });
   }
+  // MP4 qualities. REA 2026-12-28 (vidlink bundle + live probes): the
+  // "primary" catalog is NOT only hakunaymatata — qualities also land on
+  // ailok.pe (flags:["cors-allowed"], requiresProxy:false, direct browser
+  // playback intended) for titles mzfi serves promo-only (Spider-Verse,
+  // John Wick 4, Top Gun Maverick). Dropping non-hakunaymatata hosts made
+  // those resolve to sources:[] here AND on the CF Worker (CF egress gets
+  // no ailok qualities at all — Vercel egress does). All quality keys often
+  // point at ONE file (e.g. every key = the same 480P h265), so dedupe by
+  // URL and label from the filename when it carries a resolution.
+  // fzmovies.cms stays dropped: dead from Vercel egress (fetch failed,
+  // re-verified 2026-12-28). alternates{} exists in the bundle transform
+  // (dash/hls entries) but was empty in all 14 live samples; HLS alternates
+  // are wired through /hls proxy anyway, DASH has no player here.
+  const seenUrls = new Set<string>();
   const qualities = stream?.qualities || {};
   for (const [q, v] of Object.entries<any>(qualities)) {
     const u = typeof v === "string" ? v : v?.url;
-    if (u && (u.includes("bcdnxw.") || u.includes("bcdn."))) {
-      sources.push({ quality: `${q}p`, url: u, provider: u.includes("bcdnxw.") ? "vidlink (bcdnxw)" : "vidlink (bcdn)", type: "mp4", ref: (v?.headers?.referer || v?.headers?.Referer || "").includes("filmboom") ? "filmboom" : undefined });
+    if (!u || typeof u !== "string" || seenUrls.has(u)) continue;
+    let host = "";
+    try { host = new URL(u).hostname; } catch { continue; }
+    if (host.includes("fzmovies")) continue;
+    seenUrls.add(u);
+    const fileRes = decodeURIComponent(u).match(/[-_](\d{3,4})P[-_.]/i)?.[1];
+    sources.push({
+      quality: `${fileRes || q}p`,
+      url: u,
+      provider: `vidlink (${host.split(".")[0]})`,
+      type: "mp4",
+      ref: (v?.headers?.referer || v?.headers?.Referer || "").includes("filmboom") ? "filmboom" : undefined,
+    });
+  }
+  for (const [name, alt] of Object.entries<any>(stream?.alternates || {})) {
+    if (alt?.type === "hls" && alt?.playlist) {
+      const ck = alt.headers?.Cookie || alt.headers?.cookie || "";
+      const rf = alt.headers?.Referer || alt.headers?.referer || "";
+      sources.push({
+        quality: "Auto",
+        url: `/hls/manifest?url=${encodeURIComponent(alt.playlist)}&ck=${encodeURIComponent(ck)}&ref=${encodeURIComponent(rf)}`,
+        provider: `vidlink (alt ${name})`,
+        type: "hls",
+      });
     }
   }
   const subtitles = (stream?.captions || [])

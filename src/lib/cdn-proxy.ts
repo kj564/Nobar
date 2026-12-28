@@ -256,11 +256,43 @@ async function tryVidlink(
 
   // Absolutize relative proxy paths returned by the cdn-proxy
   // (/hls/manifest, /hls/segment) so they route through the gateway/Worker.
-  const sources: Array<{ quality: string; url: string; provider: string; type: string; auth?: any }> = (
+  let sources: Array<{ quality: string; url: string; provider: string; type: string; auth?: any }> = (
     data.sources || []
   ).map((s: any) =>
     s?.url?.startsWith("/") ? { ...s, url: proxyUrl(s.url) } : s
   );
+
+  // REA 2026-12-28: vidlink's "primary" catalog also serves MP4 qualities
+  // on ailok.pe (cors-allowed, direct playback) for titles mzfi gives
+  // promo-only — but CF egress gets NO ailok qualities, so the Worker
+  // returns sources:[] for e.g. Spider-Verse while Vercel egress gets the
+  // file. When the Worker is empty, ask the Vercel resolver instead.
+  if (sources.length === 0 && hasNobarProxy()) {
+    try {
+      const vParams = new URLSearchParams({
+        tmdbId: String(tmdbId), kind, season: String(season), episode: String(episode),
+      });
+      const vRes = await fetch(nobarProxyPath(`/vidlink/resolve?${vParams}`), {
+        signal: AbortSignal.timeout(20000),
+      });
+      if (vRes.ok) {
+        const vData = await vRes.json();
+        const vSources = (vData.sources || []).map((s: any) =>
+          s?.url?.startsWith("/") ? { ...s, url: nobarProxyPath(s.url) } : s
+        );
+        if (vSources.length > 0) {
+          dbg(`vidlink: Worker empty, Vercel resolver gave ${vSources.length} sources`);
+          sources = vSources;
+          if ((vData.subtitles || []).length > 0) {
+            data = { ...data, subtitles: vData.subtitles.map((s: any) =>
+              s?.url?.startsWith("/") ? { ...s, url: nobarProxyPath(s.url) } : s) };
+          }
+        }
+      }
+    } catch (e: any) {
+      dbg(`vidlink: Vercel resolver fallback error ${String(e?.message || e).slice(0, 80)}`);
+    }
+  }
 
   const hasHls = sources.some((s: any) => s.type === "hls" || s.type === "hls-direct");
   if (hasHls) {
@@ -276,8 +308,10 @@ async function tryVidlink(
   const mp4Sources = sources
     .filter((s: any) => s.type === "mp4" && s.url)
     .map((s: any) => {
-      if (s.url.includes("bcdnxw.")) {
-        if (bcdnxwProxyUrl) {
+      if (s.url.includes("bcdnxw.") || s.url.includes("ailok.pe")) {
+        // ailok.pe: cors-allowed direct file (REA 2026-12-28) — never route
+        // through the CF Worker proxy, CF egress can't reach that catalog.
+        if (bcdnxwProxyUrl && s.url.includes("bcdnxw.")) {
           return {
             quality: s.quality,
             url: `${bcdnxwProxyUrl}/?url=${encodeURIComponent(s.url)}`,

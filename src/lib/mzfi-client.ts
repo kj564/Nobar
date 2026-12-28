@@ -147,7 +147,7 @@ async function searchMzfi(
     // Do NOT prefix-match: "The Matrix" must never resolve to
     // "The Matrix Reloaded" (a different film). Only the exact title (after
     // qualifier-stripping) is accepted.
-    const norm = (s: string) => s.toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g, "").replace(/[^a-z0-9]/g, "").replace(/(19|20)\d{2}$/g, "");
+    const norm = (s: string) => s.toLowerCase().replace(/\[[^\]]*\]|\([^)]*\)/g, "").replace(/[^a-z0-9]/g, "").replace(/(19|20)\d{2}$/, "");
     const wantNorm = norm(title);
     const exact = items.filter((item: any) => norm(item.title || "") === wantNorm);
     if (exact.length === 0) {

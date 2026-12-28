@@ -1,8 +1,9 @@
 "use client";
 
 import { useState, useEffect, useRef, useCallback, useMemo } from "react";
-import { Play, Pause, Volume2, VolumeX, Maximize, Settings, Subtitles, Loader2, Gauge, Wifi } from "lucide-react";
+import { Play, Pause, Volume2, VolumeX, Maximize, Settings, Subtitles, Loader2, Gauge, Wifi, AlertTriangle, MonitorPlay, RotateCcw } from "lucide-react";
 import { resolveStream, isStaticMode, getResolveDebug } from "@/lib/cdn-proxy";
+import { fetchExternalIdsClient } from "@/lib/tmdb-client";
 
 // Build a subtitle proxy URL that routes through the cdn-proxy Worker's
 // /subtitle endpoint. This converts SRT → WebVTT on the fly (browsers
@@ -68,6 +69,102 @@ type Subtitle = {
   url: string;
 };
 
+// ─────────────────────────────────────────────────────────────────────
+// Embed fallback providers — LAST RESORT when the direct chain (vidlink →
+// vidsrc.su → 2embed → mzfi → lk21) yields nothing playable. Each entry is
+// a public embed player loaded in the USER'S browser via <iframe>, keyed on
+// TMDB/IMDB IDs — no scraping, no proxy egress, works on static deploys.
+//
+// Owner directive keeps vidlink.pro first. The rest are coverage extenders:
+// aggregators license/rip different catalogs, so titles missing from one
+// (e.g. brand-new Indonesian releases like Badut Gendong) may still exist
+// on another. Cross-origin iframes hide their internals, so "is it empty?"
+// cannot be detected programmatically — the provider row lets the user hop
+// manually instead of staring at a blank vidlink.pro frame.
+// ─────────────────────────────────────────────────────────────────────
+type EmbedProvider = {
+  id: string;
+  name: string;
+  build: (args: {
+    tmdbId: number;
+    imdbId?: string;
+    kind: "movie" | "tv";
+    season?: number;
+    episode?: number;
+  }) => string;
+};
+
+const EMBED_PROVIDERS: EmbedProvider[] = [
+  {
+    id: "vidlink",
+    name: "VidLink",
+    build: ({ tmdbId, kind, season, episode }) =>
+      kind === "tv"
+        ? `https://vidlink.pro/tv/${tmdbId}/${season ?? 1}/${episode ?? 1}`
+        : `https://vidlink.pro/movie/${tmdbId}`,
+  },
+  {
+    id: "2embed",
+    name: "2Embed",
+    // Accepts TMDB and IMDB keys; IMDB preferred when known.
+    build: ({ tmdbId, imdbId, kind, season, episode }) => {
+      const id = imdbId || tmdbId;
+      return kind === "tv"
+        ? `https://www.2embed.cc/embedtv/${id}&s=${season ?? 1}&e=${episode ?? 1}`
+        : `https://www.2embed.cc/embed/${id}`;
+    },
+  },
+  {
+    id: "vidsrcxyz",
+    name: "VidSrc",
+    // Query-param style endpoint; prefers IMDB, falls back to TMDB.
+    build: ({ tmdbId, imdbId, kind, season, episode }) => {
+      const key = imdbId ? `imdb=${imdbId}` : `tmdb=${tmdbId}`;
+      return kind === "tv"
+        ? `https://vidsrc.xyz/embed/tv?${key}&season=${season ?? 1}&episode=${episode ?? 1}`
+        : `https://vidsrc.xyz/embed/movie?${key}`;
+    },
+  },
+  {
+    id: "vidsrcto",
+    name: "VidSrc.to",
+    // Path style; TMDB IDs only.
+    build: ({ tmdbId, kind, season, episode }) =>
+      kind === "tv"
+        ? `https://vidsrc.to/embed/tv/${tmdbId}/${season ?? 1}/${episode ?? 1}`
+        : `https://vidsrc.to/embed/movie/${tmdbId}`,
+  },
+  {
+    id: "autoembed",
+    name: "AutoEmbed",
+    // TMDB IDs only; TV uses a dash-joined path.
+    build: ({ tmdbId, kind, season, episode }) =>
+      kind === "tv"
+        ? `https://autoembed.co/embed/tv/${tmdbId}-${season ?? 1}-${episode ?? 1}`
+        : `https://autoembed.co/embed/movie/${tmdbId}`,
+  },
+  {
+    id: "multiembed",
+    name: "MultiEmbed",
+    // Superembed family; accepts both TMDB and IMDB keys.
+    build: ({ tmdbId, imdbId, kind, season, episode }) => {
+      const base = `https://multiembed.mov/?video_id=${imdbId || tmdbId}`;
+      return kind === "tv"
+        ? `${base}&s=${season ?? 1}&e=${episode ?? 1}`
+        : base;
+    },
+  },
+  {
+    id: "embedsu",
+    name: "Embed.su",
+    // Path style; TMDB IDs only.
+    build: ({ tmdbId, kind, season, episode }) =>
+      kind === "tv"
+        ? `https://embed.su/embed/tv/${tmdbId}/${season ?? 1}/${episode ?? 1}`
+        : `https://embed.su/embed/movie/${tmdbId}`,
+  },
+];
+
 type NativePlayerProps = {
   tmdbId: number;
   title: string;
@@ -75,10 +172,16 @@ type NativePlayerProps = {
   season?: number;
   episode?: number;
   year?: string;
-  runtimeMin?: number;
+  // Expected duration in minutes (TMDB movie runtime / episode runtime).
+  // Used twice: (1) sent to the resolver so same-title different-film
+  // candidates are rejected PRE-PLAY via the catalog's year+duration
+  // metadata; (2) verified against the ACTUAL video duration on
+  // loadedmetadata — a video whose length wildly differs from the film is
+  // almost certainly the wrong upload → auto-advance to the next source.
+  runtime?: number;
 };
 
-export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, year, runtimeMin }: NativePlayerProps) {
+export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, year, runtime }: NativePlayerProps) {
   const [sources, setSources] = useState<StreamSource[]>([]);
   // Resolve trace for ?debug=1 (shows which source step failed).
   const [debugLines, setDebugLines] = useState<string[]>([]);
@@ -124,6 +227,55 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
   const shakaRef = useRef<any>(null);  // shaka.Player instance
   const hlsRef = useRef<any>(null);    // hls.js instance
   const shakaLoadedRef = useRef(false);
+
+  // ── Wrong-film guard state (duration verification + source bookkeeping) ──
+  const sourcesRef = useRef<StreamSource[]>([]);
+  const activeSourceRef = useRef<StreamSource | null>(null);
+  const triedUrlsRef = useRef<Set<string>>(new Set());     // URLs already failed/mismatched
+  const checkedUrlsRef = useRef<Set<string>>(new Set());   // URLs already duration-verified
+  const [mismatchNotice, setMismatchNotice] = useState<string | null>(null);
+  const [mismatchFinal, setMismatchFinal] = useState<string | null>(null);
+
+  // ── embed fallback (last resort — owner directive) ──
+  // When the direct chain yields nothing playable (resolver returns zero
+  // sources / every source dead / resolve request itself fails), auto-drop
+  // into the embed provider list (vidlink.pro first, then coverage
+  // extenders). Cross-origin iframes cannot be probed for emptiness, so a
+  // provider row lets the user switch manually. External player = their UI
+  // (possible ads) — hence last resort only.
+  // resolveNonce lets the user retry the direct chain from the fallback UI.
+  const [showEmbedFallback, setShowEmbedFallback] = useState(false);
+  const [resolveNonce, setResolveNonce] = useState(0);
+  const [embedProviderIdx, setEmbedProviderIdx] = useState(0);
+  // IMDB ID (lazily fetched when the fallback is visible) — several embed
+  // providers have different/better coverage keyed on IMDB than TMDB.
+  const [imdbId, setImdbId] = useState<string | undefined>(undefined);
+
+  const embedProvider =
+    EMBED_PROVIDERS[Math.min(embedProviderIdx, EMBED_PROVIDERS.length - 1)];
+  const embedFallbackUrl = embedProvider.build({
+    tmdbId,
+    imdbId,
+    kind,
+    season,
+    episode,
+  });
+
+  // Lazy IMDB lookup — runs once per fallback visibility, TMDB /external_ids
+  // is CORS-open so this also works on static deploys. Non-fatal on failure:
+  // providers then fall back to TMDB-keyed URLs.
+  useEffect(() => {
+    if (!showEmbedFallback) return;
+    let cancelled = false;
+    fetchExternalIdsClient(tmdbId, kind)
+      .then((r) => {
+        if (!cancelled && r.imdbId) setImdbId(r.imdbId);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [showEmbedFallback, tmdbId, kind]);
 
   const streamUrl = kind === "tv" && season && episode
     ? `/api/stream/${tmdbId}?kind=tv&season=${season}&episode=${episode}`
@@ -347,15 +499,28 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
     setDashSource(null);
     setActiveSource(null);
     setUsingDash(false);
+    // Reset wrong-film guard bookkeeping for this resolve round.
+    triedUrlsRef.current = new Set();
+    checkedUrlsRef.current = new Set();
+    setMismatchNotice(null);
+    setMismatchFinal(null);
+    setShowEmbedFallback(false);
+    // Reset embed provider selection + IMDB id so each resolve round starts
+    // from the default provider (vidlink.pro) with fresh ID data.
+    setEmbedProviderIdx(0);
+    setImdbId(undefined);
 
     // Use CDN proxy resolver (works in both dev + GitHub Pages static mode).
-    // Pass title + year so the resolver can try lk21 as a fallback source
-    // when vidlink.pro has no HLS stream for this title.
-    resolveStream(tmdbId, kind, season, episode, title, year, runtimeMin)
+    // Pass title + year + runtime so the resolver can (a) try lk21 as a
+    // fallback source when vidlink.pro has no HLS stream and (b) reject
+    // same-title different-film candidates via year/duration metadata.
+    resolveStream(tmdbId, kind, season, episode, title, year, runtime)
       .then(async (data) => {
         if (cancelled) return;
         
-        setSources(data.sources || []);
+        const resolvedSources: StreamSource[] = data.sources || [];
+        setSources(resolvedSources);
+        sourcesRef.current = resolvedSources;
         setDebugLines(getResolveDebug());
         setDashSource(null); // DASH not supported in static mode (needs /api/proxy)
         // Subtitle URL handling:
@@ -367,7 +532,6 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
         //   3. Returns with Content-Type: text/vtt + CORS headers
         // This makes subtitles render correctly in the native <video> player.
         const normalizeSub = (s: Subtitle): Subtitle => {
-          if (s.url.includes("/subtitle")) return s; // already proxied VTT (resolver)
           if (s.url.includes("cacdn.hakunaymatata.com") || s.url.endsWith(".srt") || s.url.includes(".srt?")) {
             // Route through /subtitle proxy for SRT→VTT conversion.
             return { ...s, url: proxySubtitleUrl(s.url) };
@@ -407,28 +571,31 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
             console.log("[NOBAR] Using HLS source:", pickedHls.provider, "(", pickedHls.type, ")");
           } else {
             // Pick best MP4 quality (highest resolution number)
-            // Default: highest H.264 up to 1080p (2160 HEVC is ~9GB/film,
-            // opt-in via quality menu); fall back to highest overall.
-            const h264 = data.sources.filter((s: StreamSource) => /h264/i.test(s.quality) && parseInt(s.quality) <= 1080);
-            const pool = h264.length ? h264 : data.sources;
-            const best = pool.reduce((b: StreamSource, s: StreamSource) =>
+            const best = data.sources.reduce((b: StreamSource, s: StreamSource) =>
               parseInt(s.quality) > parseInt(b.quality) ? s : b
             );
             setActiveSource(best);
           }
         }
-        // No direct sources — the player shows "Stream not available".
-        // (Idlix vidhide embed fallback removed 2026-12-06: no embeds.)
+        // No direct sources — owner directive: auto-fallback to the
+        // vidlink.pro public embed (it resolves by TMDB ID and may still
+        // have the title via its own internal servers).
+        if (!data.sources || data.sources.length === 0) {
+          console.log("[NOBAR] No direct sources — falling back to vidlink.pro embed");
+          setShowEmbedFallback(true);
+        }
       })
       .catch((e) => {
         if (cancelled) return;
-        // No embed fallback — direct playback only. Player shows "Stream not available".
+        // Resolve itself failed (proxy down / network error) — the vidlink
+        // embed does not depend on any of our proxies, so it can still play.
         console.warn("[NOBAR] resolveStream failed:", e);
+        setShowEmbedFallback(true);
       })
       .finally(() => { if (!cancelled) setLoading(false); });
 
     return () => { cancelled = true; };
-  }, [tmdbId, kind, season, episode]);
+  }, [tmdbId, kind, season, episode, resolveNonce]);
 
   // ── Initialize Shaka when dashSource arrives + video element is mounted ──
   // DASH is currently DISABLED (see source selection strategy above).
@@ -479,11 +646,85 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
     };
   }, [dashSource, loadShaka]);
 
+  // ── Wrong-film guard: source advancing + duration verification ──
+  // Every source URL is tried at most once (the old "first different URL"
+  // error recovery could ping-pong A↔B forever). Both playback errors AND
+  // duration mismatches funnel through advanceSource.
+  const advanceSource = useCallback((reason: string, finalMsg?: string) => {
+    const cur = activeSourceRef.current;
+    if (cur) triedUrlsRef.current.add(cur.url);
+    const next = sourcesRef.current.find((s) => !triedUrlsRef.current.has(s.url));
+    if (next) {
+      console.log(`[NOBAR] ${reason} — trying next source: ${next.provider} ${next.quality}`);
+      activeSourceRef.current = next;
+      setActiveSource(next);
+    } else {
+      console.log(`[NOBAR] ${reason} — no more direct sources → vidlink.pro embed fallback`);
+      if (finalMsg) setMismatchFinal(finalMsg);
+      // Direct list exhausted — auto-drop into the vidlink.pro embed.
+      // It is TMDB-ID based, so it plays the CORRECT film even when every
+      // direct candidate was a wrong-film duration mismatch.
+      setShowEmbedFallback(true);
+      activeSourceRef.current = null;
+      setActiveSource(null);
+    }
+  }, []);
+
+  // Retry the DIRECT chain from the vidlink.pro embed fallback screen.
+  // Re-runs the resolve effect (fresh bookkeeping); if the direct chain is
+  // still dead, the embed auto-activates again on the next resolve round.
+  const retryDirectSources = useCallback(() => {
+    setShowEmbedFallback(false);
+    setResolveNonce((n) => n + 1);
+  }, []);
+
+  // Verify the ACTUAL video duration against the expected film runtime.
+  // A video whose length wildly differs from the film is almost certainly
+  // the wrong upload (trailer, another movie, clip). Tolerance: movies are
+  // strict (uploads track TMDB closely), TV loose (episode metadata noisier).
+  const verifyVideoDuration = useCallback((v: HTMLVideoElement, sourceUrl: string) => {
+    if (!runtime || runtime <= 0) return;           // no expected duration → no check
+    if (checkedUrlsRef.current.has(sourceUrl)) return; // one verdict per URL
+    const d = v.duration;
+    if (!isFinite(d) || d <= 0) return;             // metadata not ready yet (hls.js)
+    checkedUrlsRef.current.add(sourceUrl);
+    const expectedSec = runtime * 60;
+    const fmt = (s: number) => `${Math.round(s / 60)}m`;
+    // TEASER GUARD (owner bug report 2026-12-27): mzfi geo-locked resolves
+    // can slip a ~22-second teaser past the source filter (e.g. when the
+    // expected runtime is unknown). A feature/episode is NEVER under 2
+    // minutes when the expected runtime is ≥ 10 minutes — reject it here
+    // instead of playing 22 seconds of trailer.
+    if (d < 120) {
+      if (expectedSec >= 600) {
+        console.warn(`[NOBAR] WRONG-FILM GUARD: teaser ${fmt(d)} vs expected ${runtime}m src=${sourceUrl.slice(0, 70)}`);
+        setMismatchNotice(`Video hanya ${Math.round(d)} detik (teaser/trailer, bukan film) — mencoba sumber lain…`);
+        advanceSource(`teaser ${fmt(d)} vs ${runtime}m`);
+      }
+      return;                                       // short expected content — too short to judge
+    }
+    const tol = kind === "tv"
+      ? Math.max(300, 0.15 * expectedSec)
+      : Math.max(240, 0.08 * expectedSec);
+    const diff = Math.abs(d - expectedSec);
+    if (diff > tol) {
+      console.warn(`[NOBAR] WRONG-FILM GUARD: video ${fmt(d)} ≠ expected ${runtime}m (diff ${fmt(diff)} > tol ${fmt(tol)}) src=${sourceUrl.slice(0, 70)}`);
+      setMismatchNotice(`Durasi video (${fmt(d)}) tidak sesuai film ini (${runtime} m) — mencoba sumber lain…`);
+      advanceSource(`duration mismatch ${fmt(d)} vs ${runtime}m`);
+    } else {
+      // Source verified — clear notices left over from a skipped source.
+      setMismatchNotice(null);
+      setMismatchFinal(null);
+    }
+  }, [runtime, kind, advanceSource]);
+
   // ── Video events (MP4 + HLS mode — Shaka handles its own) ──
   useEffect(() => {
     const v = videoRef.current;
     if (!v || usingDash) return;
     if (!activeSource) return;
+
+    activeSourceRef.current = activeSource;
 
     // ── Attach video event listeners FIRST (works for both MP4 and HLS) ──
     // HLS.js / native HLS set video.src which fires the same events as MP4.
@@ -508,7 +749,10 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
 
     const handlers: Record<string, () => void> = {
       timeupdate: () => setCurrentTime(v.currentTime),
-      durationchange: () => setDuration(v.duration || 0),
+      durationchange: () => {
+        setDuration(v.duration || 0);
+        if (activeSource) verifyVideoDuration(v, activeSource.url);
+      },
       play: () => { setPlaying(true); setBuffering(false); },
       pause: () => setPlaying(false),
       waiting: () => setBuffering(true),
@@ -516,26 +760,25 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
       canplay: () => setBuffering(false),
       volumechange: () => { setMuted(v.muted); setVolume(v.volume); },
       // ERROR RECOVERY: if the active direct source fails (bcdnxw 429,
-      // network error, format issue), try the next direct source in the
-      // list. No embed fallback — direct playback only. When the list is
+      // network error, format issue), try the next UNTRIED source. Each URL
+      // is attempted at most once per resolve round (triedUrlsRef) — the old
+      // "first different URL" pick could loop A↔B forever. When the list is
       // exhausted, clear the source so the player shows "Stream not available".
       error: () => {
         const e = v.error;
         if (!e) return;
         console.warn("[NOBAR] Video error:", e.code, "src=" + v.src.slice(0, 60));
-        // Code 4 = MEDIA_ERR_SRC_NOT_SUPPORTED, Code 2 = MEDIA_ERR_NETWORK.
-        const next = sources.find((s) => s.url !== activeSource?.url);
-        if (next) {
-          console.log("[NOBAR] Trying next direct source:", next.provider, next.quality);
-          setActiveSource(next);
-        } else {
-          console.log("[NOBAR] No more direct sources — showing unavailable state");
-          setActiveSource(null);
-        }
+        advanceSource(`video error ${e.code}`);
       },
     };
     Object.entries(handlers).forEach(([e, fn]) => v.addEventListener(e, fn as EventListener));
     v.setAttribute("webkit-playsinline", "true");
+
+    // Late runtime race: for TV, the episode runtime prop can arrive AFTER
+    // this effect ran and after the video's durationchange already fired —
+    // re-verify immediately if metadata is already loaded (verifyVideoDuration
+    // is in deps, so this also re-runs whenever the runtime changes).
+    if (activeSource && v.duration > 0) verifyVideoDuration(v, activeSource.url);
 
     // ── HLS source: use hls.js for adaptive bitrate ──
     // hls-direct = vidlink.pro zero-egress path (CloudFront signed URL query auth)
@@ -555,6 +798,9 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
         try { hlsRef.current.destroy(); } catch {}
         hlsRef.current = null;
       }
+      // Fatal-error retry flag — reset per source (declared here so the
+      // error handler closure below sees a fresh value for each source).
+      let hlsFatalRetried = false;
 
       // Native HLS (Safari/iOS) — no blob URL, better battery, smoother.
       // Works for: lk21 HLS (CORS-open, no auth needed)
@@ -650,10 +896,20 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
           hls.on(HlsClass.Events.ERROR, (_event: any, data: any) => {
             if (data.fatal) {
               console.error("[NOBAR] HLS fatal error:", data.type, data.details);
-              if (data.type === HlsClass.ErrorTypes.NETWORK_ERROR) {
+              // manifestLoadError is a hard fail (dead/blocked manifest — e.g.
+              // Referer-gated CDN that browsers cannot satisfy): advance at
+              // once. startLoad() resets hls.js retry counters, so retrying
+              // it just loops forever on a black player. Other network
+              // errors (segment hiccups) get ONE retry, then advance.
+              if (data.details === "manifestLoadError" || data.details === "manifestParsingError") {
+                try { hls.destroy(); } catch {}
+                advanceSource(`hls ${data.details}`);
+              } else if (data.type === HlsClass.ErrorTypes.NETWORK_ERROR && !hlsFatalRetried) {
+                hlsFatalRetried = true;
                 hls.startLoad();
               } else {
-                hls.destroy();
+                try { hls.destroy(); } catch {}
+                advanceSource(`hls fatal ${data.details}`);
               }
             }
           });
@@ -699,7 +955,7 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
       clearTimeout(autoplayTimer);
       Object.entries(handlers).forEach(([e, fn]) => v.removeEventListener(e, fn));
     };
-  }, [activeSource, usingDash]);
+  }, [activeSource, usingDash, verifyVideoDuration, advanceSource]);
 
   // ── Subtitle track registry: create empty tracks on load, fetch VTT lazily ──
   // OPTIMIZATION: Previously we fetched ALL 15 VTT files on page load
@@ -1043,16 +1299,82 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
     );
   }
 
-  // No stream at all
+  // No direct stream at all — owner directive: auto-fallback to the embed
+  // provider list (vidlink.pro first, then coverage extenders; see
+  // EMBED_PROVIDERS above for the why).
   if (!activeSource && !dashSource) {
+    if (!showEmbedFallback) {
+      // Transient frame: "Coba server langsung" was clicked but the
+      // re-resolve effect hasn't flipped back to loading yet. Neutral
+      // placeholder — never remount the embed against the user's request.
+      return (
+        <div className="relative bg-black aspect-video overflow-hidden rounded-lg flex items-center justify-center">
+          <Loader2 className="w-10 h-10 text-brand-500 animate-spin" />
+        </div>
+      );
+    }
     return (
-      <div className="relative bg-black aspect-video overflow-hidden rounded-lg flex items-center justify-center">
-        <p className="text-sm text-gray-400">Stream not available.</p>
-        {typeof window !== "undefined" && new URLSearchParams(window.location.search).get("debug") === "1" && debugLines.length > 0 && (
-          <pre className="absolute bottom-2 left-2 right-2 text-[10px] leading-4 text-left text-green-300 bg-black/70 rounded p-2 overflow-auto max-h-32 whitespace-pre-wrap">
-            {debugLines.join("\n")}
-          </pre>
-        )}
+      <div className="space-y-2">
+        <div className="relative bg-black aspect-video overflow-hidden rounded-lg">
+          <iframe
+            key={`${embedProvider.id}-${embedFallbackUrl}`}
+            title={`${title} — ${embedProvider.name} embed (fallback)`}
+            className="absolute inset-0 w-full h-full"
+            src={embedFallbackUrl}
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+            allowFullScreen
+            referrerPolicy="no-referrer"
+          />
+          {/* Fallback badge — informational only, never blocks the embed UI */}
+          <div className="absolute top-2 left-2 z-10 flex items-center gap-1.5 bg-black/70 text-white text-[10px] sm:text-xs px-2 py-1.5 rounded-md pointer-events-none">
+            <MonitorPlay className="w-3.5 h-3.5 text-brand-400 shrink-0" />
+            <span>Cadangan: {embedProvider.name}</span>
+          </div>
+          {typeof window !== "undefined" && new URLSearchParams(window.location.search).get("debug") === "1" && debugLines.length > 0 && (
+            <pre className="absolute bottom-2 left-2 right-2 text-[10px] leading-4 text-left text-green-300 bg-black/70 rounded p-2 overflow-auto max-h-32 whitespace-pre-wrap pointer-events-none">
+              {debugLines.join("\n")}
+            </pre>
+          )}
+        </div>
+
+        {/* Provider switcher — aggregators cover different catalogs, so hop
+            between embed providers when one comes up empty (iframe contents
+            are cross-origin and cannot be probed programmatically). */}
+        <div className="flex flex-wrap items-center gap-1.5">
+          {EMBED_PROVIDERS.map((p, i) => (
+            <button
+              key={p.id}
+              onClick={() => setEmbedProviderIdx(i)}
+              aria-pressed={i === embedProviderIdx}
+              className={`px-3 py-1.5 rounded-full text-xs font-medium transition touch-target ${
+                i === embedProviderIdx
+                  ? "bg-brand-500 text-white shadow-md shadow-brand-500/30"
+                  : "glass-clear text-white/70 hover:bg-white/15 hover:text-white"
+              }`}
+            >
+              {p.name}
+            </button>
+          ))}
+        </div>
+
+        {/* Notice bar: why the fallback is active + retry the direct chain */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-white/60">
+          <span className="flex items-center gap-1.5 min-w-0">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span className="min-w-0">
+              Semua server langsung tidak tersedia — memutar via cadangan {embedProvider.name} (player eksternal, mungkin ada iklan). Jika player kosong, coba tombol server cadangan lain di atas.
+              {mismatchFinal ? ` ${mismatchFinal}` : ""}
+            </span>
+          </span>
+          <button
+            onClick={retryDirectSources}
+            className="flex items-center gap-1.5 shrink-0 px-3 py-1.5 rounded-full glass-clear text-white text-xs font-medium hover:bg-white/15 transition touch-target"
+            aria-label="Coba lagi server langsung"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Coba server langsung
+          </button>
+        </div>
       </div>
     );
   }
@@ -1076,6 +1398,15 @@ export function NativePlayer({ tmdbId, title, kind = "movie", season, episode, y
           muted
           preload="auto"
         />
+
+        {/* Wrong-film guard notice — a source was skipped (bad length).
+            Shown while the next source loads; cleared on verified playback. */}
+        {mismatchNotice && (
+          <div className="absolute top-3 left-1/2 -translate-x-1/2 z-20 max-w-[90%] flex items-center gap-2 bg-black/70 text-white text-xs sm:text-sm px-3 py-2 rounded-lg pointer-events-none">
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+            <span>{mismatchNotice}</span>
+          </div>
+        )}
 
         {/* Buffering spinner — brand color on a subtle glass-clear disc */}
         {buffering && (

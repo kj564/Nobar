@@ -520,6 +520,17 @@ async function resolveStreamInner(
   }
   dbg("lk21: empty");
 
+  // ── StreamHG (198.252.105.159) — after lk21, movies only ──
+  // Owner directive 2026-12-29. Title-based wp-json catalog; the HLS
+  // token is egress-bound so the Vercel resolver proxies manifest +
+  // segments (burns Fast Origin Transfer — hence last in the chain).
+  const streamhg = await tryStreamhg(title, year, kind);
+  if (streamhg) {
+    dbg("streamhg: found");
+    return streamhg;
+  }
+  dbg("streamhg: empty");
+
   // NOTE (2026-12-06): videonode.de search was REMOVED from the chain.
   // It discovered videonode IDs by scraping lk21.de, but lk21.de redirects
   // to tv13.lk21official.cc which serves a Cloudflare challenge to the
@@ -527,7 +538,8 @@ async function resolveStreamInner(
   // endpoint /videonode/play still exists for manual use.
   // Chain is now: vidlink (primary, ID-based) → vidsrc.su relay (ID-based)
   // → 2embed/premilkyway (ID-based, movies) → mzfi (title fallback) →
-  // browser-direct mzfi → lk21 → vidlink.pro embed fallback (in the player).
+  // browser-direct mzfi → lk21 → streamhg (proxied HLS, movies) →
+  // vidlink.pro embed fallback (in the player).
 
   // No direct source found. Owner directive update: the PLAYER now auto-falls
   // back to the vidlink.pro PUBLIC EMBED (TMDB-ID based, own multi-server
@@ -588,6 +600,44 @@ async function tryLk21(
     }
   } catch (e) {
     console.warn("[NOBAR] lk21 resolve failed:", e);
+  }
+  return null;
+}
+
+// Try StreamHG resolver on the non-CF nobar-proxy — movies only, and
+// only when the proxy exists (the HLS token is bound to its egress, so
+// there is no browser-direct or Worker path for this source).
+async function tryStreamhg(
+  title?: string,
+  year?: string,
+  kind: "movie" | "tv" = "movie"
+): Promise<null | {
+  sources: Array<{ quality: string; url: string; provider: string; type: string; auth?: any }>;
+  subtitles: Array<{ language: string; url: string }>;
+  embedUrl?: string | null;
+}> {
+  if (!title || kind !== "movie" || !hasNobarProxy()) return null;
+  const params = new URLSearchParams({ title, ...(year ? { year } : {}) });
+  try {
+    const res = await fetch(nobarProxyPath(`/streamhg/resolve?${params}`), {
+      signal: AbortSignal.timeout(45000), // wp-json + page + embed + master + variant
+    });
+    if (!res.ok) {
+      dbg(`streamhg: HTTP ${res.status}`);
+      return null;
+    }
+    const data = await res.json();
+    if (data.sources?.length > 0) {
+      const sources = data.sources.map((src: any) =>
+        src?.url?.startsWith("/") ? { ...src, url: nobarProxyPath(src.url) } : src
+      );
+      console.log("[NOBAR] streamhg resolved:", sources[0].provider);
+      return { sources, subtitles: data.subtitles || [], embedUrl: null };
+    }
+    if (data.notes?.length) dbg(`streamhg: ${String(data.notes[data.notes.length - 1]).slice(0, 100)}`);
+  } catch (e) {
+    dbg(`streamhg: error ${String(e).slice(0, 80)}`);
+    console.warn("[NOBAR] streamhg resolve failed:", e);
   }
   return null;
 }

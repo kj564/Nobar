@@ -1167,6 +1167,229 @@ async function vidlinkResolve(tmdbId: string, kind: "movie" | "tv", season: numb
   return result;
 }
 
+// ─── StreamHG resolver — 198.252.105.159 (REA 2026-12-29) ───────────
+// WordPress (muvipro) catalog "LK21 Gratis Indo" on a bare IP. Owner
+// directive 2026-12-29: install it despite the mostly-adult catalog,
+// via the StreamHG slot only. Flow:
+//   wp-json search (title) → post slug → ?player=4 page →
+//   iplayerhls.com/e/<code> embed → packed-JS unpack →
+//   hls2 master on *.cdn-centaurus.com (signed token, asn= bound).
+// The token is bound to the egress that fetched the embed (manifest
+// from another egress = 403 even with correct Referer), so resolve
+// fetches embed + master + variant in ONE invocation and playback
+// goes through /streamhg/manifest + /streamhg/segment on this same
+// Vercel egress. That burns Vercel Fast Origin Transfer for every
+// segment — this source sits AFTER lk21 in the chain for that reason.
+// Hardsub only; no separate subtitle tracks. Movies only.
+const STREAMHG_SITE = "http://198.252.105.159";
+const streamhgCache = new Map<string, CacheEntry>();
+const STREAMHG_CACHE_TTL_MS = 60 * 60 * 1000; // token e=129600 (36h); 1h is safe
+
+// Dean Edwards packer unpack WITHOUT eval: parse p/a/c/k and run the
+// standard substitution. Remote code is never executed server-side.
+function unpackPackedJs(html: string): string | null {
+  const m = /eval\(function\(p,a,c,k,e,d\)\{[\s\S]*?\}\('((?:\\.|[^'\\])*)',(\d+),(\d+),'((?:\\.|[^'\\])*)'\.split\('\|'\)/.exec(html);
+  if (!m) return null;
+  const unesc = (s: string) => s.replace(/\\(.)/g, "$1");
+  let p = unesc(m[1]);
+  const a = Number(m[2]);
+  let c = Number(m[3]);
+  const k = unesc(m[4]).split("|");
+  const encode = (n: number): string =>
+    (n < a ? "" : encode(Math.floor(n / a))) +
+    ((n %= a) > 35 ? String.fromCharCode(n + 29) : n.toString(36));
+  while (c--) {
+    if (k[c]) p = p.replace(new RegExp(`\\b${encode(c)}\\b`, "g"), k[c]);
+  }
+  return p;
+}
+
+function streamhgHostAllowed(u: string): boolean {
+  try {
+    const url = new URL(u);
+    if (url.protocol !== "https:") return false;
+    return (
+      /^[a-z0-9-]+\.cdn-centaurus\.com$/i.test(url.hostname) ||
+      url.hostname === "cdn-centaurus.com" ||
+      /^[a-z0-9-]+\.leadershipstrategy\.sbs$/i.test(url.hostname) ||
+      url.hostname === "leadershipstrategy.sbs" ||
+      (url.hostname === "iplayerhls.com" && url.pathname.startsWith("/stream/"))
+    );
+  } catch {
+    return false;
+  }
+}
+
+function streamhgNorm(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+}
+
+async function streamhgResolve(title: string, year: string | undefined) {
+  const notes: string[] = [];
+  const searchUrl =
+    `${STREAMHG_SITE}/wp-json/wp/v2/search?search=${encodeURIComponent(title)}&per_page=20`;
+  const sRes = await fetch(searchUrl, {
+    headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+    signal: AbortSignal.timeout(20000),
+  });
+  if (!sRes.ok) throw new Error(`wp-json search HTTP ${sRes.status}`);
+  const hits: Array<{ id: number; title: string; url: string }> = await sRes.json();
+  const want = streamhgNorm(title);
+  const scored = hits
+    .map((h) => {
+      const slug = streamhgNorm(decodeURIComponent(new URL(h.url).pathname));
+      const t = streamhgNorm(h.title || "");
+      let score = 0;
+      if (t === want || slug === want) score = 100;
+      else if (t.startsWith(want) || slug.startsWith(want)) score = 80;
+      else if (t.includes(want) || slug.includes(want)) score = 60;
+      const slugYear = /(?:^|\s)(19|20)\d{2}(?:\s|$)/.exec(slug)?.[0]?.trim();
+      if (year && slugYear) score += slugYear === year ? 20 : -50;
+      return { ...h, score };
+    })
+    .filter((h) => h.score >= 60)
+    .sort((x, y) => y.score - x.score)
+    .slice(0, 3);
+  if (scored.length === 0) {
+    return { sources: [], subtitles: [], provider: "streamhg", notes: [`no wp-json match for "${title}"`] };
+  }
+
+  for (const hit of scored) {
+    // Server 4 is the StreamHG slot on this theme; probe 4 first, then
+    // the other slots in case a post parks StreamHG elsewhere.
+    for (const player of [4, 3, 2, 1]) {
+      try {
+        const pageUrl = `${hit.url}${hit.url.includes("?") ? "&" : "?"}player=${player}`;
+        const pRes = await fetch(pageUrl, {
+          headers: { "User-Agent": BROWSER_UA, Accept: "text/html" },
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!pRes.ok) { notes.push(`${hit.title} player=${player}: HTTP ${pRes.status}`); continue; }
+        const page = await pRes.text();
+        const embed = /https:\/\/(?:iplayerhls\.com|streamhg\.com|hglink\.to|dhtpre\.com)\/e\/[A-Za-z0-9]+/.exec(page)?.[0];
+        if (!embed) { notes.push(`${hit.title} player=${player}: no StreamHG embed`); continue; }
+
+        const eRes = await fetch(embed, {
+          headers: { "User-Agent": BROWSER_UA, Accept: "text/html", Referer: pageUrl },
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!eRes.ok) { notes.push(`embed ${embed}: HTTP ${eRes.status}`); continue; }
+        const unpacked = unpackPackedJs(await eRes.text());
+        if (!unpacked) { notes.push(`embed ${embed}: packed JS not found`); continue; }
+        const master =
+          /"hls2"\s*:\s*"(https:\/\/[^"]+\.m3u8[^"]*)"/.exec(unpacked)?.[1] ||
+          /(https:\/\/[a-z0-9.-]+\.cdn-centaurus\.com\/[^"'\s]+\.m3u8[^"'\s]*)/.exec(unpacked)?.[1];
+        if (!master || !streamhgHostAllowed(master)) {
+          notes.push(`embed ${embed}: no allowed HLS master`);
+          continue;
+        }
+
+        // Verify + measure in the same invocation that minted the token.
+        const mRes = await fetch(master, {
+          headers: { "User-Agent": BROWSER_UA, Accept: "*/*", Referer: embed, Origin: new URL(embed).origin },
+          signal: AbortSignal.timeout(20000),
+        });
+        if (!mRes.ok) { notes.push(`master fetch HTTP ${mRes.status} (token egress-bound)`); continue; }
+        const masterText = await mRes.text();
+        let quality = "Auto";
+        let duration: number | undefined;
+        const variantMatch = /#EXT-X-STREAM-INF:[^\n]*RESOLUTION=\d+x(\d+)[^\n]*\n([^\n#]+)/.exec(masterText);
+        const variantUrl = variantMatch
+          ? new URL(variantMatch[2].trim(), master).toString()
+          : master;
+        if (variantMatch) quality = `${variantMatch[1]}p`;
+        if (streamhgHostAllowed(variantUrl)) {
+          const vRes = await fetch(variantUrl, {
+            headers: { "User-Agent": BROWSER_UA, Accept: "*/*", Referer: embed, Origin: new URL(embed).origin },
+            signal: AbortSignal.timeout(20000),
+          });
+          if (vRes.ok) {
+            const vText = await vRes.text();
+            const total = [...vText.matchAll(/#EXTINF:([\d.]+)/g)]
+              .reduce((acc, x) => acc + Number(x[1]), 0);
+            if (total > 0) duration = Math.round(total);
+          } else {
+            notes.push(`variant fetch HTTP ${vRes.status}`);
+          }
+        }
+
+        const proxied =
+          `/streamhg/manifest?u=${encodeURIComponent(master)}&ref=${encodeURIComponent(embed)}`;
+        return {
+          sources: [{ quality, url: proxied, provider: "streamhg (lk21 gratis)", type: "hls" }],
+          subtitles: [],
+          provider: "streamhg",
+          matchedTitle: hit.title,
+          duration,
+          notes,
+        };
+      } catch (e: any) {
+        notes.push(`${hit.title} player=${player}: ${String(e?.message || e).slice(0, 100)}`);
+      }
+    }
+  }
+  return { sources: [], subtitles: [], provider: "streamhg", notes };
+}
+
+async function handleStreamhgManifest(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  const target = url.searchParams.get("u") || "";
+  const ref = url.searchParams.get("ref") || "https://iplayerhls.com/";
+  if (!streamhgHostAllowed(target)) {
+    return Response.json({ error: "host not allowed" }, { status: 403, headers: CORS });
+  }
+  try {
+    const res = await fetch(target, {
+      headers: { "User-Agent": BROWSER_UA, Accept: "*/*", Referer: ref, Origin: new URL(ref).origin },
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) return Response.json({ error: `manifest HTTP ${res.status}` }, { status: 502, headers: CORS });
+    const text = await res.text();
+    const rewrite = (u: string) => {
+      const abs = new URL(u, target).toString();
+      const kind = abs.includes(".m3u8") ? "manifest" : "segment";
+      return `/api/nobar/streamhg/${kind}?u=${encodeURIComponent(abs)}&ref=${encodeURIComponent(ref)}`;
+    };
+    const rewritten = text.split("\n").map((line) => {
+      const t = line.trim();
+      if (!t) return line;
+      if (t.startsWith("#")) {
+        return line.replace(/URI="([^"]+)"/g, (_m, u) => `URI="${rewrite(u)}"`);
+      }
+      return rewrite(t);
+    }).join("\n");
+    return new Response(rewritten, {
+      headers: { ...CORS, "Content-Type": "application/vnd.apple.mpegurl", "Cache-Control": "no-store" },
+    });
+  } catch (e: any) {
+    return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
+  }
+}
+
+async function handleStreamhgSegment(req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  const target = url.searchParams.get("u") || "";
+  const ref = url.searchParams.get("ref") || "https://iplayerhls.com/";
+  if (!streamhgHostAllowed(target)) {
+    return Response.json({ error: "host not allowed" }, { status: 403, headers: CORS });
+  }
+  const h: Record<string, string> = {
+    "User-Agent": BROWSER_UA, Accept: "*/*", Referer: ref, Origin: new URL(ref).origin,
+  };
+  const range = req.headers.get("range");
+  if (range) h["Range"] = range;
+  try {
+    const res = await fetch(target, { headers: h, signal: AbortSignal.timeout(60000) });
+    const headers: Record<string, string> = { ...CORS, "Cache-Control": "no-store" };
+    for (const k of ["content-type", "content-length", "content-range", "accept-ranges"]) {
+      const v = res.headers.get(k); if (v) headers[k] = v;
+    }
+    return new Response(res.body, { status: res.status, headers });
+  } catch (e: any) {
+    return Response.json({ error: String(e?.message || e) }, { status: 502, headers: CORS });
+  }
+}
+
 // ─── videonode.de resolver (REA 2026-12-29) ─────────────────────────
 // videonode.de is not a catalog: it is the embed router LK21 (lk21.de →
 // tvNN.lk21official.cc) puts in front of three file hosts:
@@ -1410,7 +1633,7 @@ export async function handle(req: Request): Promise<Response> {
         endpoints: [
           "/health", "/lk21/search?q=", "/lk21/resolve?title=&year=&kind=",
           "/mzfi/resolve?title=&year=&kind=&season=&episode=", "/mzfi/health", "/vidlink/resolve?tmdbId=&kind=&season=&episode=",
-          "/mp4?url=", "/subtitle?url=",
+          "/mp4?url=", "/subtitle?url=", "/streamhg/resolve?title=&year=",
         ],
       },
       { headers: CORS }
@@ -1539,6 +1762,31 @@ export async function handle(req: Request): Promise<Response> {
         { status: 502, headers: CORS });
     }
   }
+
+  if (path === "/streamhg/resolve" || path === "/streamhg/resolve/") {
+    const title = url.searchParams.get("title") || "";
+    const year = url.searchParams.get("year") || undefined;
+    if (!title) return Response.json({ error: "title parameter required" }, { status: 400, headers: CORS });
+    const cacheKey = `streamhg:${title}:${year || ""}`;
+    const hit = streamhgCache.get(cacheKey);
+    if (hit && hit.expires > Date.now()) {
+      return Response.json({ ...(hit.data as object), cached: true },
+        { headers: { ...CORS, "Cache-Control": "no-store" } });
+    }
+    try {
+      const result = await streamhgResolve(title, year);
+      const responseData = { title, year: year || "", kind: "movie", ...result };
+      if (result.sources.length > 0) {
+        streamhgCache.set(cacheKey, { data: responseData, expires: Date.now() + STREAMHG_CACHE_TTL_MS });
+      }
+      return Response.json(responseData, { headers: { ...CORS, "Cache-Control": "no-store" } });
+    } catch (e) {
+      return Response.json({ sources: [], subtitles: [], error: e instanceof Error ? e.message : String(e) },
+        { status: 502, headers: CORS });
+    }
+  }
+  if (path === "/streamhg/manifest" || path === "/streamhg/manifest/") return handleStreamhgManifest(req);
+  if (path === "/streamhg/segment" || path === "/streamhg/segment/") return handleStreamhgSegment(req);
 
   if (path === "/mp4" || path === "/mp4/") return handleMp4(req);
   if (path === "/hls/manifest" || path === "/hls/manifest/") return handleHlsManifest(req);

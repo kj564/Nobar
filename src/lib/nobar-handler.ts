@@ -1339,7 +1339,7 @@ async function streamhgTryCandidates(
         let masterText = "";
         let masterUsed = master;
         for (const att of attempts) {
-          if (!streamhgHostAllowed(att.url)) return null;
+          if (!streamhgHostAllowed(att.url)) continue;
           try {
             const mRes = await fetch(att.url, {
               headers: {
@@ -1348,9 +1348,9 @@ async function streamhgTryCandidates(
               },
               signal: AbortSignal.timeout(8000),
             });
-            if (!mRes.ok) { notes.push(`${att.label} fetch HTTP ${mRes.status}`); return null; }
+            if (!mRes.ok) { notes.push(`${att.label} fetch HTTP ${mRes.status}`); continue; }
             const text = await mRes.text();
-            if (!text.includes("#EXTM3U")) { notes.push(`${att.label}: not a playlist`); return null; }
+            if (!text.includes("#EXTM3U")) { notes.push(`${att.label}: not a playlist`); continue; }
             masterText = text;
             masterUsed = att.url;
             break;

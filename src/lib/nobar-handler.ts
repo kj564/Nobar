@@ -1167,6 +1167,233 @@ async function vidlinkResolve(tmdbId: string, kind: "movie" | "tv", season: numb
   return result;
 }
 
+// ─── videonode.de resolver (REA 2026-12-29) ─────────────────────────
+// videonode.de is not a catalog: it is the embed router LK21 (lk21.de →
+// tvNN.lk21official.cc) puts in front of three file hosts:
+//   iframe3/p2p/<id>    → POST /api.php host=p2p    → playcdn.de/<slug>
+//                         → GET playcdn.de/verify/<slug> → HLS fileUrl
+//   iframe3/cast/<id>   → POST /api.php host=cast   → mfw09.org/e/<code>
+//                         → ECDSA attest + PoW + AES-GCM playback → HLS
+//   iframe/hydrax/<id>  → POST /api.php host=hydrax → abyssplayer slug
+//                         (SoTrym MP4 on GCS; embed-domain locked since
+//                         2026-12-12, no direct source returned)
+// No TMDB-id search exists; discovery is title slug on lk21.de.
+type VnHost = "p2p" | "cast" | "hydrax";
+interface VnSource { quality: string; url: string; provider: string; type: string }
+
+async function vnApiPhp(host: VnHost, id: string): Promise<string> {
+  const res = await fetch("https://videonode.de/api.php", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Referer: "https://videonode.de/",
+      "User-Agent": BROWSER_UA,
+    },
+    body: `host=${host}&id=${encodeURIComponent(id)}`,
+  });
+  if (!res.ok) throw new Error(`videonode api.php HTTP ${res.status}`);
+  const data = (await res.json()) as { embedUrl?: string; error?: string };
+  if (!data.embedUrl) throw new Error(`videonode api.php: ${data.error || "no embedUrl"}`);
+  return data.embedUrl;
+}
+
+async function vnResolveP2p(id: string): Promise<VnSource[]> {
+  const embedUrl = await vnApiPhp("p2p", id);
+  const slug = embedUrl.split("/").pop()?.split("?")[0];
+  if (!slug) throw new Error("playcdn slug not found");
+  const res = await fetch(`https://playcdn.de/verify/${slug}`, {
+    headers: { "User-Agent": BROWSER_UA, Referer: "https://playcdn.de/" },
+  });
+  if (!res.ok) throw new Error(`playcdn verify HTTP ${res.status}`);
+  const data = (await res.json()) as { status?: string; fileUrl?: string };
+  if (data.status !== "success" || !data.fileUrl) throw new Error(`playcdn verify: ${data.status || "no fileUrl"}`);
+  return [{ quality: "Auto", url: data.fileUrl, provider: "videonode (p2p/playcdn)", type: "hls" }];
+}
+
+// cast PoW hash (custom SipHash-like, from mfw09 pow.js)
+const VN_BE = 512, VN_LT = VN_BE - 1, VN_LR = 0x9e3779b1, VN_HR = 0x85ebca77;
+const vnRot = (t: number, e: number) => ((t << e) | (t >>> (32 - e))) >>> 0;
+function vnMix(t: Uint32Array) {
+  t[0] = (t[0] + t[1]) >>> 0; t[3] = vnRot(t[3] ^ t[0], 16);
+  t[2] = (t[2] + t[3]) >>> 0; t[1] = vnRot(t[1] ^ t[2], 12);
+  t[0] = (t[0] + t[1]) >>> 0; t[3] = vnRot(t[3] ^ t[0], 8);
+  t[2] = (t[2] + t[3]) >>> 0; t[1] = vnRot(t[1] ^ t[2], 7);
+}
+function vnHash(t: Uint8Array): Uint32Array {
+  const e = new Uint32Array([1779033703, 3144134277, 1013904242, 2773480762]);
+  for (let i = 0; i < t.length; i++) { e[0] = vnRot((e[0] + t[i]) >>> 0, 7); vnMix(e); }
+  for (let i = 0; i < 8; i++) vnMix(e);
+  const r = new Uint32Array(VN_BE);
+  for (let i = 0; i < VN_BE; i++) { vnMix(e); r[i] = (e[0] ^ e[2]) >>> 0; }
+  for (let i = 0; i < 2; i++) for (let s = 0; s < VN_BE; s++) {
+    const a = r[s] & VN_LT;
+    let c = vnRot((r[s] + r[a]) >>> 0, 13);
+    c = (c ^ (Math.imul(r[(s + 1) & VN_LT], VN_LR) >>> 0)) >>> 0;
+    r[s] = c; e[0] = (e[0] ^ c) >>> 0; vnMix(e);
+  }
+  const n = new Uint32Array(8), o = VN_BE / 8;
+  for (let i = 0; i < 8; i++) {
+    vnMix(e); let s = e[0];
+    for (let c = 0; c < o; c++) { const d = r[i * o + c]; s = vnRot((s + d) >>> 0, 5); s = (s ^ (Math.imul(d, VN_HR) >>> 0)) >>> 0; }
+    n[i] = (s ^ e[2]) >>> 0;
+  }
+  return n;
+}
+function vnLeadingZeros(t: Uint32Array): number {
+  let e = 0;
+  for (const n of t) { if (n === 0) { e += 32; continue; } return e + Math.clz32(n); }
+  return e;
+}
+function vnB64UrlDecode(s: string): Uint8Array {
+  const t = s.replace(/-/g, "+").replace(/_/g, "/");
+  const bin = atob(t + "=".repeat((4 - (t.length % 4)) % 4));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+function vnB64UrlEncode(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "");
+}
+
+async function vnResolveCast(id: string): Promise<VnSource[]> {
+  const embedUrl = await vnApiPhp("cast", id);
+  const code = embedUrl.split("/").pop()?.split("?")[0];
+  if (!code) throw new Error("mfw09 code not found");
+  const base = new URL(embedUrl).origin;
+  const post = async (path: string, body: unknown, extra: Record<string, string> = {}) => {
+    const res = await fetch(`${base}${path}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "User-Agent": BROWSER_UA, Referer: `${base}/e/${code}`, ...extra },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(`cast ${path} HTTP ${res.status}`);
+    return res.json() as Promise<any>;
+  };
+  const challenge = await post("/api/videos/access/challenge", {});
+  const keyPair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const signature = vnB64UrlEncode(new Uint8Array(await crypto.subtle.sign(
+    { name: "ECDSA", hash: "SHA-256" }, keyPair.privateKey, new TextEncoder().encode(challenge.nonce))));
+  const pubKey = await crypto.subtle.exportKey("jwk", keyPair.publicKey);
+  const attest = await post("/api/videos/access/attest", {
+    viewer_id: "", device_id: "", challenge_id: challenge.challenge_id, nonce: challenge.nonce,
+    signature, public_key: pubKey,
+    client: {
+      user_agent: BROWSER_UA, architecture: "x86", bitness: "64", platform: "Win32",
+      platform_version: "", model: "", ua_full_version: "137.0.0.0",
+      brand_full_versions: [{ brand: "Chromium", version: "137.0.0.0" }],
+      pixel_ratio: 1, screen_width: 1920, screen_height: 1080, color_depth: 24,
+      languages: ["id-ID", "id", "en-US"], timezone: "Asia/Jakarta",
+      hardware_concurrency: 8, device_memory: 8, touch_points: 0,
+      webgl_vendor: "Google Inc. (Google)", webgl_renderer: "ANGLE (Google Vulkan)",
+    },
+  });
+  if (!attest.token) throw new Error("cast attest: no token");
+  const fingerprint = { token: attest.token, viewer_id: attest.viewer_id, device_id: attest.device_id, confidence: attest.confidence };
+  const embedHeaders = {
+    "X-Embed-Origin": "videonode.de",
+    "X-Embed-Referer": "https://videonode.de/",
+    "X-Embed-Parent": `${base}/e/${code}`,
+  };
+  const cap = await post(`/api/videos/${code}/embed/captcha`, { fingerprint }, embedHeaders);
+  let solution: string | null = null;
+  const start = Date.now();
+  for (let counter = 0; ; counter++) {
+    if (vnLeadingZeros(vnHash(new TextEncoder().encode(`${cap.pow_nonce}:${counter}`))) >= cap.pow_difficulty) {
+      solution = String(counter); break;
+    }
+    if ((counter & 1023) === 0 && Date.now() - start > 20000) break;
+  }
+  if (solution === null) throw new Error("cast PoW timeout");
+  const ver = await post(`/api/videos/${code}/embed/captcha/verify`,
+    { pow_token: cap.pow_token, solution, fingerprint }, embedHeaders);
+  if (!ver.token) throw new Error("cast captcha verify: no token");
+  const pb = await post(`/api/videos/${code}/embed/playback`, { fingerprint },
+    { ...embedHeaders, "X-Captcha-Token": ver.token });
+  const playback = pb.playback;
+  if (!playback) throw new Error("cast playback: empty");
+  const version = parseInt(String(playback.version || "1"), 10);
+  const parts: string[] = playback.key_parts || [];
+  const selected = version >= 1 && version <= 20
+    ? [parts[version - 1], parts[31 - version - 1]].filter(Boolean)
+    : parts;
+  const decoded = selected.map(vnB64UrlDecode);
+  const key = new Uint8Array(decoded.reduce((a, p) => a + p.length, 0));
+  let off = 0;
+  for (const p of decoded) { key.set(p, off); off += p.length; }
+  const cryptoKey = await crypto.subtle.importKey("raw", key, "AES-GCM", false, ["decrypt"]);
+  const plain = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: vnB64UrlDecode(playback.iv) }, cryptoKey, vnB64UrlDecode(playback.payload));
+  const config = JSON.parse(new TextDecoder().decode(plain));
+  return (config.sources || [])
+    .filter((s: any) => s?.url)
+    .map((s: any) => ({
+      quality: String(s.label || s.quality || "Auto"),
+      url: String(s.url),
+      provider: "videonode (cast/mfw09)",
+      type: "hls",
+    }));
+}
+
+async function vnResolveById(id: string, host: VnHost): Promise<{ sources: VnSource[]; note?: string }> {
+  if (host === "p2p") return { sources: await vnResolveP2p(id) };
+  if (host === "cast") return { sources: await vnResolveCast(id) };
+  const embedUrl = await vnApiPhp("hydrax", id);
+  return { sources: [], note: `hydrax embed ${embedUrl} (domain-locked, no direct source)` };
+}
+
+function vnSlug(title: string): string {
+  return title.toLowerCase().replace(/[''`]/g, "").replace(/&/g, "and")
+    .replace(/[^a-z0-9]+/g, "-").replace(/-+/g, "-").replace(/^-+|-+$/g, "");
+}
+
+async function videonodeResolve(title: string, year: string | undefined, kind: "movie" | "tv", season: number, episode: number) {
+  const tried: Array<{ url: string; status: number | string; ids: number }> = [];
+  const base = vnSlug(title);
+  const slugs = [...new Set([
+    ...(year ? [`${base}-${year}`] : []),
+    base,
+    base.replace(/^the-/, ""),
+    ...(year ? [`${base.replace(/^the-/, "")}-${year}`] : []),
+  ])];
+  const paths: string[] = [];
+  for (const slug of slugs) {
+    if (kind === "tv") paths.push(`/series/${slug}-season-${season}-episode-${episode}/`, `/series/${slug}/`);
+    else paths.push(`/movie/${slug}/`);
+  }
+  const found = new Map<string, { host: VnHost; id: string }>();
+  for (const path of paths) {
+    const url = `https://lk21.de${path}`;
+    try {
+      const res = await fetch(url, { headers: LK21_HEADERS, redirect: "follow" });
+      const html = await res.text();
+      const ids = [...html.matchAll(/videonode\.de\/iframe3?\/(p2p|cast|hydrax)\/([A-Za-z0-9_-]+)/g)];
+      tried.push({ url: res.url, status: res.status, ids: ids.length });
+      for (const m of ids) found.set(`${m[1]}:${m[2]}`, { host: m[1] as VnHost, id: m[2] });
+      if (found.size > 0) break;
+    } catch (e) {
+      tried.push({ url, status: e instanceof Error ? e.message.slice(0, 80) : "error", ids: 0 });
+    }
+  }
+  const sources: VnSource[] = [];
+  const notes: string[] = [];
+  // p2p first (cheapest), then cast; hydrax yields no direct source.
+  const ordered = [...found.values()].sort((a, b) =>
+    ({ p2p: 0, cast: 1, hydrax: 2 }[a.host] - { p2p: 0, cast: 1, hydrax: 2 }[b.host]));
+  for (const entry of ordered) {
+    try {
+      const r = await vnResolveById(entry.id, entry.host);
+      sources.push(...r.sources);
+      if (r.note) notes.push(r.note);
+      if (sources.length > 0 && entry.host === "p2p") break;
+    } catch (e) {
+      notes.push(`${entry.host}/${entry.id}: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+  return { sources, subtitles: [], provider: "videonode", ids: ordered, tried, notes };
+}
+
 // ─── HTTP server ──────────────────────────────────────────────────────
 export async function handle(req: Request): Promise<Response> {
   const url = new URL(req.url);
@@ -1277,6 +1504,39 @@ export async function handle(req: Request): Promise<Response> {
       return Response.json({ tmdbId, kind, season, episode, ...result }, { headers: CORS });
     } catch (e) {
       return Response.json({ sources: [], subtitles: [], error: e instanceof Error ? e.message : String(e) }, { status: 502, headers: CORS });
+    }
+  }
+
+  if (path === "/videonode/resolve" || path === "/videonode/resolve/") {
+    const title = url.searchParams.get("title") || "";
+    const year = url.searchParams.get("year") || undefined;
+    const kind = (url.searchParams.get("kind") || "movie") as "movie" | "tv";
+    const season = Number(url.searchParams.get("season")) || 1;
+    const episode = Number(url.searchParams.get("episode")) || 1;
+    if (!title) return Response.json({ error: "title parameter required" }, { status: 400, headers: CORS });
+    try {
+      const result = await videonodeResolve(title, year, kind, season, episode);
+      return Response.json({ title, year: year || "", kind, season, episode, ...result },
+        { headers: { ...CORS, "Cache-Control": "no-store" } });
+    } catch (e) {
+      return Response.json({ sources: [], subtitles: [], error: e instanceof Error ? e.message : String(e) },
+        { status: 502, headers: CORS });
+    }
+  }
+
+  if (path === "/videonode/play" || path === "/videonode/play/") {
+    const id = url.searchParams.get("id") || "";
+    const host = (url.searchParams.get("host") || "p2p") as VnHost;
+    if (!/^[A-Za-z0-9_-]+$/.test(id) || !["p2p", "cast", "hydrax"].includes(host)) {
+      return Response.json({ error: "id and host=p2p|cast|hydrax required" }, { status: 400, headers: CORS });
+    }
+    try {
+      const result = await vnResolveById(id, host);
+      return Response.json({ id, host, subtitles: [], ...result },
+        { headers: { ...CORS, "Cache-Control": "no-store" } });
+    } catch (e) {
+      return Response.json({ sources: [], subtitles: [], error: e instanceof Error ? e.message : String(e) },
+        { status: 502, headers: CORS });
     }
   }
 

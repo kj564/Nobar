@@ -1390,6 +1390,33 @@ async function streamhgTryCandidates(
   return null;
 }
 
+
+// Fetch following redirects manually so Referer/Origin survive the
+// iplayerhls.com/stream 302 hop to cdn-centaurus (undici drops them
+// cross-origin) and every hop stays inside the host allowlist.
+async function streamhgFetch(target: string, ref: string, timeoutMs: number, range?: string | null): Promise<Response> {
+  let current = target;
+  for (let hop = 0; hop < 4; hop++) {
+    const h: Record<string, string> = {
+      "User-Agent": BROWSER_UA, Accept: "*/*", Referer: ref, Origin: new URL(ref).origin,
+    };
+    if (range) h["Range"] = range;
+    const res = await fetch(current, {
+      headers: h, redirect: "manual", signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get("location");
+      if (!loc) return res;
+      const next = new URL(loc, current).toString();
+      if (!streamhgHostAllowed(next)) return res;
+      current = next;
+      continue;
+    }
+    return res;
+  }
+  throw new Error("too many redirects");
+}
+
 async function handleStreamhgManifest(req: Request): Promise<Response> {
   const url = new URL(req.url);
   const target = url.searchParams.get("u") || "";
@@ -1398,10 +1425,7 @@ async function handleStreamhgManifest(req: Request): Promise<Response> {
     return Response.json({ error: "host not allowed" }, { status: 403, headers: CORS });
   }
   try {
-    const res = await fetch(target, {
-      headers: { "User-Agent": BROWSER_UA, Accept: "*/*", Referer: ref, Origin: new URL(ref).origin },
-      signal: AbortSignal.timeout(12000),
-    });
+    const res = await streamhgFetch(target, ref, 20000);
     if (!res.ok) return Response.json({ error: `manifest HTTP ${res.status}` }, { status: 502, headers: CORS });
     const text = await res.text();
     const rewrite = (u: string) => {
@@ -1432,13 +1456,8 @@ async function handleStreamhgSegment(req: Request): Promise<Response> {
   if (!streamhgHostAllowed(target)) {
     return Response.json({ error: "host not allowed" }, { status: 403, headers: CORS });
   }
-  const h: Record<string, string> = {
-    "User-Agent": BROWSER_UA, Accept: "*/*", Referer: ref, Origin: new URL(ref).origin,
-  };
-  const range = req.headers.get("range");
-  if (range) h["Range"] = range;
   try {
-    const res = await fetch(target, { headers: h, signal: AbortSignal.timeout(60000) });
+    const res = await streamhgFetch(target, ref, 60000, req.headers.get("range"));
     const headers: Record<string, string> = { ...CORS, "Cache-Control": "no-store" };
     for (const k of ["content-type", "content-length", "content-range", "accept-ranges"]) {
       const v = res.headers.get(k); if (v) headers[k] = v;

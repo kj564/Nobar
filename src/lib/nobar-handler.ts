@@ -1213,6 +1213,8 @@ function streamhgHostAllowed(u: string): boolean {
       url.hostname === "cdn-centaurus.com" ||
       /^[a-z0-9-]+\.leadershipstrategy\.sbs$/i.test(url.hostname) ||
       url.hostname === "leadershipstrategy.sbs" ||
+      url.hostname === "qooglecdn.com" ||
+      /^[a-z0-9-]+\.qooglecdn\.com$/i.test(url.hostname) ||
       (url.hostname === "iplayerhls.com" && url.pathname.startsWith("/stream/"))
     );
   } catch {

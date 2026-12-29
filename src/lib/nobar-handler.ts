@@ -1226,11 +1226,21 @@ function streamhgNorm(s: string): string {
 
 async function streamhgResolve(title: string, year: string | undefined) {
   const notes: string[] = [];
+  // Slug-guess fast path: wp-json search on this host takes ~13s, most
+  // posts are /{title-slug}/ or /{title-slug}-{year}/. Try guesses
+  // first; search only when no guess page carries a StreamHG embed.
+  const slugBase = streamhgNorm(title).replace(/ /g, "-");
+  const guesses = [...new Set([
+    `${STREAMHG_SITE}/${slugBase}/`,
+    ...(year ? [`${STREAMHG_SITE}/${slugBase}-${year}/`] : []),
+  ])].map((url) => ({ id: 0, title, url, score: 90 }));
+  const fromGuesses = await streamhgTryCandidates(guesses, notes);
+  if (fromGuesses) return fromGuesses;
   const searchUrl =
     `${STREAMHG_SITE}/wp-json/wp/v2/search?search=${encodeURIComponent(title)}&per_page=20`;
   const sRes = await fetch(searchUrl, {
     headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
-    signal: AbortSignal.timeout(20000),
+    signal: AbortSignal.timeout(12000),
   });
   if (!sRes.ok) throw new Error(`wp-json search HTTP ${sRes.status}`);
   const hits: Array<{ id: number; title: string; url: string }> = await sRes.json();
@@ -1251,10 +1261,17 @@ async function streamhgResolve(title: string, year: string | undefined) {
     .sort((x, y) => y.score - x.score)
     .slice(0, 3);
   if (scored.length === 0) {
-    return { sources: [], subtitles: [], provider: "streamhg", notes: [`no wp-json match for "${title}"`] };
+    return { sources: [], subtitles: [], provider: "streamhg", notes: [...notes, `no wp-json match for "${title}"`] };
   }
+  const fromSearch = await streamhgTryCandidates(scored, notes);
+  return fromSearch || { sources: [], subtitles: [], provider: "streamhg", notes };
+}
 
-  for (const hit of scored) {
+async function streamhgTryCandidates(
+  candidates: Array<{ id: number; title: string; url: string; score: number }>,
+  notes: string[]
+) {
+  for (const hit of candidates) {
     // Server 4 is the StreamHG slot on this theme; probe 4 first, then
     // the other slots in case a post parks StreamHG elsewhere.
     for (const player of [4, 3, 2, 1]) {
@@ -1262,7 +1279,7 @@ async function streamhgResolve(title: string, year: string | undefined) {
         const pageUrl = `${hit.url}${hit.url.includes("?") ? "&" : "?"}player=${player}`;
         const pRes = await fetch(pageUrl, {
           headers: { "User-Agent": BROWSER_UA, Accept: "text/html" },
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(12000),
         });
         if (!pRes.ok) { notes.push(`${hit.title} player=${player}: HTTP ${pRes.status}`); continue; }
         const page = await pRes.text();
@@ -1271,7 +1288,7 @@ async function streamhgResolve(title: string, year: string | undefined) {
 
         const eRes = await fetch(embed, {
           headers: { "User-Agent": BROWSER_UA, Accept: "text/html", Referer: pageUrl },
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(12000),
         });
         if (!eRes.ok) { notes.push(`embed ${embed}: HTTP ${eRes.status}`); continue; }
         const unpacked = unpackPackedJs(await eRes.text());
@@ -1287,7 +1304,7 @@ async function streamhgResolve(title: string, year: string | undefined) {
         // Verify + measure in the same invocation that minted the token.
         const mRes = await fetch(master, {
           headers: { "User-Agent": BROWSER_UA, Accept: "*/*", Referer: embed, Origin: new URL(embed).origin },
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(12000),
         });
         if (!mRes.ok) { notes.push(`master fetch HTTP ${mRes.status} (token egress-bound)`); continue; }
         const masterText = await mRes.text();
@@ -1301,7 +1318,7 @@ async function streamhgResolve(title: string, year: string | undefined) {
         if (streamhgHostAllowed(variantUrl)) {
           const vRes = await fetch(variantUrl, {
             headers: { "User-Agent": BROWSER_UA, Accept: "*/*", Referer: embed, Origin: new URL(embed).origin },
-            signal: AbortSignal.timeout(20000),
+            signal: AbortSignal.timeout(12000),
           });
           if (vRes.ok) {
             const vText = await vRes.text();
@@ -1328,7 +1345,7 @@ async function streamhgResolve(title: string, year: string | undefined) {
       }
     }
   }
-  return { sources: [], subtitles: [], provider: "streamhg", notes };
+  return null;
 }
 
 async function handleStreamhgManifest(req: Request): Promise<Response> {
@@ -1341,7 +1358,7 @@ async function handleStreamhgManifest(req: Request): Promise<Response> {
   try {
     const res = await fetch(target, {
       headers: { "User-Agent": BROWSER_UA, Accept: "*/*", Referer: ref, Origin: new URL(ref).origin },
-      signal: AbortSignal.timeout(20000),
+      signal: AbortSignal.timeout(12000),
     });
     if (!res.ok) return Response.json({ error: `manifest HTTP ${res.status}` }, { status: 502, headers: CORS });
     const text = await res.text();

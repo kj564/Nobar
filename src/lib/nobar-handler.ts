@@ -1215,7 +1215,8 @@ function streamhgHostAllowed(u: string): boolean {
       url.hostname === "leadershipstrategy.sbs" ||
       url.hostname === "qooglecdn.com" ||
       /^[a-z0-9-]+\.qooglecdn\.com$/i.test(url.hostname) ||
-      (url.hostname === "iplayerhls.com" && url.pathname.startsWith("/stream/"))
+      (["iplayerhls.com", "hgcloud.to", "streamhg.com", "hglink.to"].includes(url.hostname) &&
+        url.pathname.startsWith("/stream/"))
     );
   } catch {
     return false;
@@ -1288,33 +1289,34 @@ async function streamhgTryCandidates(
   notes: string[]
 ) {
   for (const hit of candidates) {
-    // Server 4 is the StreamHG slot on this theme; probe 4 first, then
-    // the other slots in case a post parks StreamHG elsewhere.
-    for (const player of [4]) {
+    // StreamHG slot varies by post age: player=4 (iplayerhls) on older
+    // posts, player=3 (hgcloud) on newer ones. Probe both in parallel;
+    // sequential probing blew the function timeout on this slow host.
+    const perPlayer = await Promise.all([4, 3].map(async (player) => {
       try {
         const pageUrl = `${hit.url}${hit.url.includes("?") ? "&" : "?"}player=${player}`;
         const pRes = await fetch(pageUrl, {
           headers: { "User-Agent": BROWSER_UA, Accept: "text/html" },
           signal: AbortSignal.timeout(30000),
         });
-        if (!pRes.ok) { notes.push(`${hit.title} player=${player}: HTTP ${pRes.status}`); continue; }
+        if (!pRes.ok) { notes.push(`${hit.title} player=${player}: HTTP ${pRes.status}`); return null; }
         const page = await pRes.text();
-        const embed = /https:\/\/(?:iplayerhls\.com|streamhg\.com|hglink\.to|dhtpre\.com)\/e\/[A-Za-z0-9]+/.exec(page)?.[0];
-        if (!embed) { notes.push(`${hit.title} player=${player}: no StreamHG embed`); continue; }
+        const embed = /https:\/\/(?:iplayerhls\.com|hgcloud\.to|streamhg\.com|hglink\.to|dhtpre\.com)\/e\/[A-Za-z0-9]+/.exec(page)?.[0];
+        if (!embed) { notes.push(`${hit.title} player=${player}: no StreamHG embed`); return null; }
 
         const eRes = await fetch(embed, {
           headers: { "User-Agent": BROWSER_UA, Accept: "text/html", Referer: pageUrl },
           signal: AbortSignal.timeout(8000),
         });
-        if (!eRes.ok) { notes.push(`embed ${embed}: HTTP ${eRes.status}`); continue; }
+        if (!eRes.ok) { notes.push(`embed ${embed}: HTTP ${eRes.status}`); return null; }
         const unpacked = unpackPackedJs(await eRes.text());
-        if (!unpacked) { notes.push(`embed ${embed}: packed JS not found`); continue; }
+        if (!unpacked) { notes.push(`embed ${embed}: packed JS not found`); return null; }
         const master =
           /"hls2"\s*:\s*"(https:\/\/[^"]+\.m3u8[^"]*)"/.exec(unpacked)?.[1] ||
           /(https:\/\/[a-z0-9.-]+\.cdn-centaurus\.com\/[^"'\s]+\.m3u8[^"'\s]*)/.exec(unpacked)?.[1];
         if (!master || !streamhgHostAllowed(master)) {
           notes.push(`embed ${embed}: no allowed HLS master`);
-          continue;
+          return null;
         }
 
         // Verify + measure in the same invocation that minted the token.
@@ -1332,7 +1334,7 @@ async function streamhgTryCandidates(
         let masterText = "";
         let masterUsed = master;
         for (const att of attempts) {
-          if (!streamhgHostAllowed(att.url)) continue;
+          if (!streamhgHostAllowed(att.url)) return null;
           try {
             const mRes = await fetch(att.url, {
               headers: {
@@ -1341,9 +1343,9 @@ async function streamhgTryCandidates(
               },
               signal: AbortSignal.timeout(8000),
             });
-            if (!mRes.ok) { notes.push(`${att.label} fetch HTTP ${mRes.status}`); continue; }
+            if (!mRes.ok) { notes.push(`${att.label} fetch HTTP ${mRes.status}`); return null; }
             const text = await mRes.text();
-            if (!text.includes("#EXTM3U")) { notes.push(`${att.label}: not a playlist`); continue; }
+            if (!text.includes("#EXTM3U")) { notes.push(`${att.label}: not a playlist`); return null; }
             masterText = text;
             masterUsed = att.url;
             break;
@@ -1351,7 +1353,7 @@ async function streamhgTryCandidates(
             notes.push(`${att.label}: ${String(e?.message || e).slice(0, 80)}`);
           }
         }
-        if (!masterText) continue;
+        if (!masterText) return null;
         let quality = "Auto";
         let duration: number | undefined;
         const variantMatch = /#EXT-X-STREAM-INF:[^\n]*RESOLUTION=\d+x(\d+)[^\n]*\n([^\n#]+)/.exec(masterText);
@@ -1387,7 +1389,10 @@ async function streamhgTryCandidates(
       } catch (e: any) {
         notes.push(`${hit.title} player=${player}: ${String(e?.message || e).slice(0, 100)}`);
       }
-    }
+      return null;
+    }));
+    const found = perPlayer.find((r) => r && r.sources.length > 0);
+    if (found) return found;
   }
   return null;
 }

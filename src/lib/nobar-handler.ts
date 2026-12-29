@@ -1327,6 +1327,11 @@ async function streamhgTryCandidates(
         const attempts: Array<{ url: string; origin: boolean; label: string }> = [
           { url: master, origin: true, label: "hls2+origin" },
           { url: master, origin: false, label: "hls2" },
+          // hls4 variant segments can sit on dead hosts (qooglecdn.com
+          // domain expired, parked page). The hls2 tree usually carries
+          // the same index-v1-a1 playlist with cdn-centaurus segments,
+          // so try it before hls4.
+          { url: master.replace(/master\.m3u8/, "index-v1-a1.m3u8"), origin: true, label: "hls2-variant" },
           ...(hls4Path
             ? [{ url: new URL(hls4Path, embed).toString(), origin: true, label: "hls4" }]
             : []),
@@ -1374,6 +1379,32 @@ async function streamhgTryCandidates(
           } else {
             notes.push(`variant fetch HTTP ${vRes.status}`);
           }
+        }
+
+        // Segment sanity: a playlist whose segments are parked/dead
+        // HTML must not enter the chain as a playable source.
+        try {
+          const vText2 = variantUrl === masterUsed
+            ? masterText
+            : await (await streamhgFetch(variantUrl, embed, 8000)).text();
+          const firstSeg = vText2.split("\n").map((l) => l.trim())
+            .find((l) => l && !l.startsWith("#"));
+          if (firstSeg) {
+            const segUrl = new URL(firstSeg, variantUrl).toString();
+            if (streamhgHostAllowed(segUrl)) {
+              const segRes = await streamhgFetch(segUrl, embed, 8000, "bytes=0-1023");
+              const segBody = new Uint8Array(await segRes.arrayBuffer());
+              const isTs = segBody[0] === 0x47;
+              const isHtml = segBody[0] === 0x3c;
+              if (!segRes.ok || isHtml || !isTs) {
+                notes.push(`segment check failed HTTP ${segRes.status}${isHtml ? " (HTML/parked)" : ""} host=${new URL(segUrl).hostname}`);
+                return null;
+              }
+            }
+          }
+        } catch (e: any) {
+          notes.push(`segment check: ${String(e?.message || e).slice(0, 80)}`);
+          return null;
         }
 
         const proxied =

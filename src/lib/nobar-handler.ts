@@ -1316,18 +1316,46 @@ async function streamhgTryCandidates(
         }
 
         // Verify + measure in the same invocation that minted the token.
-        const mRes = await fetch(master, {
-          headers: { "User-Agent": BROWSER_UA, Accept: "*/*", Referer: embed, Origin: new URL(embed).origin },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (!mRes.ok) { notes.push(`master fetch HTTP ${mRes.status} (token egress-bound)`); continue; }
-        const masterText = await mRes.text();
+        // Ladder: hls2 master with Origin, without Origin, then the
+        // hls4 /stream/ path on the embed host (live 2026-12-29: hls2
+        // master answered 502 from Vercel egress).
+        const hls4Path = /"hls4"\s*:\s*"([^"]+)"/.exec(unpacked)?.[1];
+        const attempts: Array<{ url: string; origin: boolean; label: string }> = [
+          { url: master, origin: true, label: "hls2+origin" },
+          { url: master, origin: false, label: "hls2" },
+          ...(hls4Path
+            ? [{ url: new URL(hls4Path, embed).toString(), origin: true, label: "hls4" }]
+            : []),
+        ];
+        let masterText = "";
+        let masterUsed = master;
+        for (const att of attempts) {
+          if (!streamhgHostAllowed(att.url)) continue;
+          try {
+            const mRes = await fetch(att.url, {
+              headers: {
+                "User-Agent": BROWSER_UA, Accept: "*/*", Referer: embed,
+                ...(att.origin ? { Origin: new URL(embed).origin } : {}),
+              },
+              signal: AbortSignal.timeout(8000),
+            });
+            if (!mRes.ok) { notes.push(`${att.label} fetch HTTP ${mRes.status}`); continue; }
+            const text = await mRes.text();
+            if (!text.includes("#EXTM3U")) { notes.push(`${att.label}: not a playlist`); continue; }
+            masterText = text;
+            masterUsed = att.url;
+            break;
+          } catch (e: any) {
+            notes.push(`${att.label}: ${String(e?.message || e).slice(0, 80)}`);
+          }
+        }
+        if (!masterText) continue;
         let quality = "Auto";
         let duration: number | undefined;
         const variantMatch = /#EXT-X-STREAM-INF:[^\n]*RESOLUTION=\d+x(\d+)[^\n]*\n([^\n#]+)/.exec(masterText);
         const variantUrl = variantMatch
-          ? new URL(variantMatch[2].trim(), master).toString()
-          : master;
+          ? new URL(variantMatch[2].trim(), masterUsed).toString()
+          : masterUsed;
         if (variantMatch) quality = `${variantMatch[1]}p`;
         if (streamhgHostAllowed(variantUrl)) {
           const vRes = await fetch(variantUrl, {
@@ -1345,7 +1373,7 @@ async function streamhgTryCandidates(
         }
 
         const proxied =
-          `/streamhg/manifest?u=${encodeURIComponent(master)}&ref=${encodeURIComponent(embed)}`;
+          `/streamhg/manifest?u=${encodeURIComponent(masterUsed)}&ref=${encodeURIComponent(embed)}`;
         return {
           sources: [{ quality, url: proxied, provider: "streamhg (lk21 gratis)", type: "hls" }],
           subtitles: [],

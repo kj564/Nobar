@@ -1243,11 +1243,20 @@ async function streamhgResolve(title: string, year: string | undefined) {
   if (fromGuesses) return fromGuesses;
   const searchUrl =
     `${STREAMHG_SITE}/wp-json/wp/v2/search?search=${encodeURIComponent(title)}&per_page=20`;
-  const sRes = await fetch(searchUrl, {
-    headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
-    signal: AbortSignal.timeout(12000),
-  });
-  if (!sRes.ok) throw new Error(`wp-json search HTTP ${sRes.status}`);
+  let sRes: Response;
+  try {
+    sRes = await fetch(searchUrl, {
+      headers: { "User-Agent": BROWSER_UA, Accept: "application/json" },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (e: any) {
+    return { sources: [], subtitles: [], provider: "streamhg",
+      notes: [...notes, `wp-json search: ${String(e?.message || e).slice(0, 100)}`] };
+  }
+  if (!sRes.ok) {
+    return { sources: [], subtitles: [], provider: "streamhg",
+      notes: [...notes, `wp-json search HTTP ${sRes.status}`] };
+  }
   const hits: Array<{ id: number; title: string; url: string }> = await sRes.json();
   const want = streamhgNorm(title);
   const scored = hits
@@ -1284,7 +1293,7 @@ async function streamhgTryCandidates(
         const pageUrl = `${hit.url}${hit.url.includes("?") ? "&" : "?"}player=${player}`;
         const pRes = await fetch(pageUrl, {
           headers: { "User-Agent": BROWSER_UA, Accept: "text/html" },
-          signal: AbortSignal.timeout(12000),
+          signal: AbortSignal.timeout(30000),
         });
         if (!pRes.ok) { notes.push(`${hit.title} player=${player}: HTTP ${pRes.status}`); continue; }
         const page = await pRes.text();
@@ -1293,7 +1302,7 @@ async function streamhgTryCandidates(
 
         const eRes = await fetch(embed, {
           headers: { "User-Agent": BROWSER_UA, Accept: "text/html", Referer: pageUrl },
-          signal: AbortSignal.timeout(12000),
+          signal: AbortSignal.timeout(8000),
         });
         if (!eRes.ok) { notes.push(`embed ${embed}: HTTP ${eRes.status}`); continue; }
         const unpacked = unpackPackedJs(await eRes.text());
@@ -1309,7 +1318,7 @@ async function streamhgTryCandidates(
         // Verify + measure in the same invocation that minted the token.
         const mRes = await fetch(master, {
           headers: { "User-Agent": BROWSER_UA, Accept: "*/*", Referer: embed, Origin: new URL(embed).origin },
-          signal: AbortSignal.timeout(12000),
+          signal: AbortSignal.timeout(8000),
         });
         if (!mRes.ok) { notes.push(`master fetch HTTP ${mRes.status} (token egress-bound)`); continue; }
         const masterText = await mRes.text();

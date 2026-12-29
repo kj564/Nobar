@@ -1234,7 +1234,12 @@ async function streamhgResolve(title: string, year: string | undefined) {
     `${STREAMHG_SITE}/${slugBase}/`,
     ...(year ? [`${STREAMHG_SITE}/${slugBase}-${year}/`] : []),
   ])].map((url) => ({ id: 0, title, url, score: 90 }));
-  const fromGuesses = await streamhgTryCandidates(guesses, notes);
+  // Guess pages in parallel: this host is slow (~15s/page worst case)
+  // and sequential probing blew the 60s function limit live.
+  const guessResults = await Promise.all(
+    guesses.map((g) => streamhgTryCandidates([g], notes).catch(() => null))
+  );
+  const fromGuesses = guessResults.find((r) => r && r.sources.length > 0);
   if (fromGuesses) return fromGuesses;
   const searchUrl =
     `${STREAMHG_SITE}/wp-json/wp/v2/search?search=${encodeURIComponent(title)}&per_page=20`;
@@ -1259,7 +1264,7 @@ async function streamhgResolve(title: string, year: string | undefined) {
     })
     .filter((h) => h.score >= 60)
     .sort((x, y) => y.score - x.score)
-    .slice(0, 3);
+    .slice(0, 2);
   if (scored.length === 0) {
     return { sources: [], subtitles: [], provider: "streamhg", notes: [...notes, `no wp-json match for "${title}"`] };
   }
@@ -1274,7 +1279,7 @@ async function streamhgTryCandidates(
   for (const hit of candidates) {
     // Server 4 is the StreamHG slot on this theme; probe 4 first, then
     // the other slots in case a post parks StreamHG elsewhere.
-    for (const player of [4, 3, 2, 1]) {
+    for (const player of [4]) {
       try {
         const pageUrl = `${hit.url}${hit.url.includes("?") ? "&" : "?"}player=${player}`;
         const pRes = await fetch(pageUrl, {
@@ -1318,7 +1323,7 @@ async function streamhgTryCandidates(
         if (streamhgHostAllowed(variantUrl)) {
           const vRes = await fetch(variantUrl, {
             headers: { "User-Agent": BROWSER_UA, Accept: "*/*", Referer: embed, Origin: new URL(embed).origin },
-            signal: AbortSignal.timeout(12000),
+            signal: AbortSignal.timeout(8000),
           });
           if (vRes.ok) {
             const vText = await vRes.text();
